@@ -30,8 +30,9 @@ public static class XrayConfigBuilder
     /// <param name="mode">Routing mode deciding the catch-all outbound tag.</param>
     /// <returns>A <see cref="JsonObject"/> directly serializable to the config file.</returns>
     /// <exception cref="ArgumentException">The node is null, missing its address,
-    /// has an out-of-range port, is missing a protocol-required uuid, or uses a
-    /// protocol the bundled engine has no outbound for (TUIC).</exception>
+    /// has an out-of-range port, is missing a protocol-required uuid, uses a
+    /// protocol the bundled engine has no outbound for (TUIC), or carries the
+    /// HTTP/H2 transport the engine removed (migrated to XHTTP).</exception>
     public static JsonObject Build(ProxyNode node, IReadOnlyList<ProcessRule> processRules, int localPort, ProxyMode mode)
     {
         ArgumentNullException.ThrowIfNull(processRules);
@@ -51,6 +52,10 @@ public static class XrayConfigBuilder
         {
             throw new ArgumentException("The local port must be in the range 1-65534.", nameof(localPort));
         }
+
+        // Canonicalize legacy field spellings (VMess cipher/TLS, truthy flags)
+        // so the same logical node always produces the same engine config.
+        node = ProxyNodeNormalizer.Normalize(node);
 
         AppPaths.EnsureDirectories();
 
@@ -146,7 +151,7 @@ public static class XrayConfigBuilder
             ["protocol"] = "vless",
             ["settings"] = new JsonObject { ["vnext"] = new JsonArray { (JsonNode?)vnext } },
         };
-        outbound["streamSettings"] = BuildStreamSettings(p, defaultSecurity: "none");
+        outbound["streamSettings"] = BuildStreamSettings(node, p, defaultSecurity: "none");
         return outbound;
     }
 
@@ -156,13 +161,16 @@ public static class XrayConfigBuilder
         var p = EnsureParams(node);
         var uuid = RequiredString(p, "uuid", node);
 
-        // The parser stores the TLS marker or the cipher in "security"; the
-        // cipher "tls" is not a valid vmess user security value, so fall back
-        // to "auto" when the field merely signals TLS.
-        var cipher = Str(p, "security");
-        if (string.IsNullOrEmpty(cipher) || cipher == "tls")
+        // Canonical form keeps the cipher in "cipher". Legacy documents stored
+        // the cipher (or the TLS marker) in "security"; read both without
+        // letting "tls" reach the engine as a user cipher.
+        var cipher = Str(p, "cipher");
+        var legacySecurity = Str(p, "security");
+        if (string.IsNullOrEmpty(cipher))
         {
-            cipher = "auto";
+            cipher = string.IsNullOrEmpty(legacySecurity) || legacySecurity is "tls" or "none"
+                ? "auto"
+                : legacySecurity;
         }
 
         var user = new JsonObject
@@ -185,7 +193,7 @@ public static class XrayConfigBuilder
             ["protocol"] = "vmess",
             ["settings"] = new JsonObject { ["vnext"] = new JsonArray { (JsonNode?)vnext } },
         };
-        outbound["streamSettings"] = BuildVmessStreamSettings(p);
+        outbound["streamSettings"] = BuildVmessStreamSettings(node, p);
         return outbound;
     }
 
@@ -227,7 +235,7 @@ public static class XrayConfigBuilder
             ["protocol"] = "trojan",
             ["settings"] = new JsonObject { ["servers"] = new JsonArray { (JsonNode?)server } },
         };
-        outbound["streamSettings"] = BuildStreamSettings(p, defaultSecurity: "tls");
+        outbound["streamSettings"] = BuildStreamSettings(node, p, defaultSecurity: "tls");
         return outbound;
     }
 
@@ -240,26 +248,55 @@ public static class XrayConfigBuilder
     private static JsonObject BuildHysteria2Outbound(ProxyNode node)
     {
         var p = EnsureParams(node);
+
+        // Pinned Xray 26.x contract: the hysteria outbound settings carry only
+        // version/address/port. Authentication belongs to the hysteria
+        // transport, and salamander obfuscation belongs to finalmask.udp.
         var settings = new JsonObject
         {
             ["version"] = JsonValue.Create(2),
             ["address"] = node.Address!,
             ["port"] = JsonValue.Create(node.Port),
         };
-        AddString(settings, "auth", Str(p, "password"));
+
+        var hysteriaSettings = new JsonObject { ["version"] = JsonValue.Create(2) };
+        AddString(hysteriaSettings, "auth", Str(p, "password"));
+
+        var tls = new JsonObject { ["serverName"] = Str(p, "sni") ?? node.Address! };
+        // Hysteria 2 is HTTP/3 based: QUIC requires the h3 ALPN to negotiate.
+        tls["alpn"] = GetAlpn(p) ?? new JsonArray { (JsonNode?)JsonValue.Create("h3") };
+
+        var stream = new JsonObject
+        {
+            ["network"] = "hysteria",
+            ["security"] = "tls",
+            ["tlsSettings"] = tls,
+            ["hysteriaSettings"] = hysteriaSettings,
+        };
 
         var obfs = Str(p, "obfs");
         if (!string.IsNullOrEmpty(obfs))
         {
-            var obfsSettings = new JsonObject { ["type"] = obfs };
-            AddString(obfsSettings, "password", Str(p, "obfsPassword"));
-            settings["obfs"] = obfsSettings;
-        }
+            if (!string.Equals(obfs, "salamander", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    $"Unsupported hysteria obfuscation \"{obfs}\": only salamander is supported by the bundled engine.",
+                    nameof(node));
+            }
 
-        var tls = new JsonObject { ["serverName"] = Str(p, "sni") ?? node.Address! };
-        if (GetAlpn(p) is { } alpn)
-        {
-            tls["alpn"] = alpn;
+            var maskSettings = new JsonObject();
+            AddString(maskSettings, "password", Str(p, "obfsPassword"));
+            stream["finalmask"] = new JsonObject
+            {
+                ["udp"] = new JsonArray
+                {
+                    (JsonNode?)new JsonObject
+                    {
+                        ["type"] = "salamander",
+                        ["settings"] = maskSettings,
+                    },
+                },
+            };
         }
 
         return new JsonObject
@@ -267,20 +304,15 @@ public static class XrayConfigBuilder
             ["tag"] = "proxy",
             ["protocol"] = "hysteria",
             ["settings"] = settings,
-            ["streamSettings"] = new JsonObject
-            {
-                ["network"] = "hysteria",
-                ["security"] = "tls",
-                ["tlsSettings"] = tls,
-            },
+            ["streamSettings"] = stream,
         };
     }
 
     /// <summary>
     /// Builds shared stream settings for vless/trojan: network, security,
-    /// reality/tls settings, and the ws/grpc/http transport block.
+    /// reality/tls settings, and the ws/grpc/httpupgrade transport block.
     /// </summary>
-    private static JsonObject BuildStreamSettings(Dictionary<string, JsonNode> p, string defaultSecurity)
+    private static JsonObject BuildStreamSettings(ProxyNode node, Dictionary<string, JsonNode> p, string defaultSecurity)
     {
         var network = Str(p, "network");
         if (string.IsNullOrEmpty(network))
@@ -314,9 +346,18 @@ public static class XrayConfigBuilder
             case "grpc":
                 stream["grpcSettings"] = BuildGrpcSettings(Str(p, "serviceName"));
                 break;
-            case "http":
-                stream["httpSettings"] = BuildHttpSettings(p);
+            case "httpupgrade":
+                stream["httpupgradeSettings"] = BuildHttpUpgradeSettings(p);
                 break;
+            case "h2":
+            case "http":
+                // Defensive stop: HTTP/H2 transport was removed from the bundled
+                // Xray engine (migrated to XHTTP). Import filters h2/http links
+                // before a node is stored; this guards nodes that entered the
+                // document through an older version.
+                throw new ArgumentException(
+                    "The bundled Xray engine removed HTTP/H2 transport (migrated to XHTTP); " +
+                    $"this node cannot be started (network \"{network}\").", nameof(node));
         }
 
         return stream;
@@ -324,9 +365,9 @@ public static class XrayConfigBuilder
 
     /// <summary>
     /// Builds vmess stream settings. The vmess "headerType" maps to a tcp header
-    /// type, the ws path, or the http host/path depending on the network.
+    /// type, the ws path, or the httpupgrade host/path depending on the network.
     /// </summary>
-    private static JsonObject BuildVmessStreamSettings(Dictionary<string, JsonNode> p)
+    private static JsonObject BuildVmessStreamSettings(ProxyNode node, Dictionary<string, JsonNode> p)
     {
         var network = Str(p, "network");
         if (string.IsNullOrEmpty(network))
@@ -361,13 +402,23 @@ public static class XrayConfigBuilder
             case "ws":
                 stream["wsSettings"] = BuildWsSettings(p);
                 break;
-            case "http":
-                stream["httpSettings"] = BuildHttpSettings(p);
+            case "httpupgrade":
+                stream["httpupgradeSettings"] = BuildHttpUpgradeSettings(p);
                 break;
             case "grpc":
-                // vmess links carry the service name in the path field.
-                stream["grpcSettings"] = BuildGrpcSettings(Str(p, "path"));
+                // Clash stores grpc-service-name in "serviceName"; VMess share
+                // links have historically carried it in the path field.
+                stream["grpcSettings"] = BuildGrpcSettings(Str(p, "serviceName") ?? Str(p, "path"));
                 break;
+            case "h2":
+            case "http":
+                // Defensive stop: HTTP/H2 transport was removed from the bundled
+                // Xray engine (migrated to XHTTP). Import filters h2/http links
+                // before a node is stored; this guards nodes that entered the
+                // document through an older version.
+                throw new ArgumentException(
+                    "The bundled Xray engine removed HTTP/H2 transport (migrated to XHTTP); " +
+                    $"this node cannot be started (network \"{network}\").", nameof(node));
             case "tcp" when !string.IsNullOrEmpty(headerType) && headerType != "none":
                 stream["tcpSettings"] = new JsonObject
                 {
@@ -427,17 +478,18 @@ public static class XrayConfigBuilder
         return grpc;
     }
 
-    /// <summary>Builds httpSettings (host list plus path) for vmess h2 transport.</summary>
-    private static JsonObject BuildHttpSettings(Dictionary<string, JsonNode> p)
+    /// <summary>
+    /// Builds httpupgradeSettings (host plus path). The engine expects "host"
+    /// as a plain string here — unlike httpSettings, whose host was an array —
+    /// and accepts the block with host and path populated (verified against the
+    /// pinned engine).
+    /// </summary>
+    private static JsonObject BuildHttpUpgradeSettings(Dictionary<string, JsonNode> p)
     {
-        var http = new JsonObject();
-        var host = Str(p, "host");
-        if (!string.IsNullOrEmpty(host))
-        {
-            http["host"] = new JsonArray { (JsonNode?)JsonValue.Create(host) };
-        }
-        AddString(http, "path", Str(p, "path"));
-        return http;
+        var httpUpgrade = new JsonObject();
+        AddString(httpUpgrade, "host", Str(p, "host"));
+        AddString(httpUpgrade, "path", Str(p, "path"));
+        return httpUpgrade;
     }
 
     /// <summary>

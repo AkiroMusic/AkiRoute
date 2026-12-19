@@ -1,3 +1,4 @@
+using Akiroute.Helpers;
 using Akiroute.ViewModels;
 
 namespace Akiroute.Tests.ViewModels;
@@ -38,8 +39,9 @@ public class LogsViewModelTests
         vm.Refresh();
 
         // Assert: both display strings show the placeholder.
-        Assert.Equal("(No logs)", vm.AppLogText);
-        Assert.Equal("(No logs)", vm.EngineLogText);
+        var placeholder = Loc.Get("Logs.EmptyPlaceholder");
+        Assert.Equal(placeholder, vm.AppLogText);
+        Assert.Equal(placeholder, vm.EngineLogText);
     }
 
     [Fact]
@@ -54,7 +56,7 @@ public class LogsViewModelTests
         vm.Refresh();
 
         // Assert: app side shows placeholder, engine side shows content.
-        Assert.Equal("(No logs)", vm.AppLogText);
+        Assert.Equal(Loc.Get("Logs.EmptyPlaceholder"), vm.AppLogText);
         Assert.Equal("engine-line-1", vm.EngineLogText);
     }
 

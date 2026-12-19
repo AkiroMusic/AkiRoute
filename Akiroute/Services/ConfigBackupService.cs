@@ -95,10 +95,22 @@ public static class ConfigBackupService
         try
         {
             var settings = JsonSerializer.Deserialize(json, AppJsonSerializerContext.Default.AppSettings);
-            // Semantic normalization before the caller persists anything: a
-            // syntactically valid file with explicit nulls must not be able
-            // to corrupt the live settings.
-            settings?.Normalize();
+            if (settings is null)
+            {
+                return null;
+            }
+
+            // Semantic validation before the caller persists anything: an
+            // invalid candidate must not corrupt the live settings, and the
+            // caller reports a restore failure instead of partially applying.
+            var validation = SettingsValidator.ValidateAndNormalize(settings);
+            if (!validation.IsValid)
+            {
+                Debug.WriteLine($"[ConfigBackupService] Invalid backup file {filePath}: " +
+                                string.Join("; ", validation.Errors.Select(e => e.Message)));
+                return null;
+            }
+
             return settings;
         }
         catch (JsonException ex)

@@ -208,7 +208,19 @@
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
+
+                <Button
+                    x:Name="ApplyConfigButton"
+                    Grid.Column="2"
+                    Margin="0,0,8,0"
+                    Padding="10,4"
+                    FontSize="12"
+                    CornerRadius="8"
+                    Content="Apply changes"
+                    Visibility="Collapsed"
+                    Click="ApplyConfigButton_Click" />
 
                 <Ellipse
                     x:Name="DotIndicator"

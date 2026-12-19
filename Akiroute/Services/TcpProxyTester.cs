@@ -33,6 +33,12 @@ public sealed class TcpProxyTester : IProxyTester
             return null;
         }
 
+        // UDP-only protocols cannot be probed by a TCP connect.
+        if (string.Equals(node.Type, "hysteria2", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

@@ -141,16 +141,16 @@ public partial class ProcessListViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Applies a routing action to an item by upserting/deleting just that
-    /// process's rule in <see cref="AppSettings.ProcessRules"/> and raising
-    /// <see cref="RulesChanged"/>. The persisted rule table is the source of
-    /// truth: rules for processes not currently running (and therefore absent
-    /// from <see cref="Items"/>) are never touched. Matching is
-    /// case-insensitive and keeps a single rule per process name.
+    /// Applies an EXPLICIT routing action (Proxy/Direct/Block) for one process
+    /// and raises <see cref="RulesChanged"/>. All three actions are persisted:
+    /// Proxy is a real rule, not "no rule" — otherwise an explicit proxy choice
+    /// would silently fall back to the mode's direct catch-all in
+    /// DirectOnly/ProcessOnly. Use <see cref="ResetAction"/> to return a process
+    /// to mode inheritance.
     /// </summary>
     /// <param name="item">The process item being re-routed — a live <see cref="Items"/>
     /// entry, as passed back by the per-item toggle.</param>
-    /// <param name="action">The routing action to apply.</param>
+    /// <param name="action">The explicit routing action to apply.</param>
     public void SetAction(ProcessInfoItem item, ProcessAction action)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -161,15 +161,53 @@ public partial class ProcessListViewModel : ObservableObject
             return;
         }
 
-        if (item.Action == action)
+        var existing = FindRule(processName);
+        if (item.Action == action && existing?.Action == action)
         {
             return;
         }
 
         item.Action = action;
+        RemoveRules(processName);
+        Settings.ProcessRules.Add(new ProcessRule { ProcessName = processName, Action = action });
+        RulesChanged?.Invoke(this, EventArgs.Empty);
+    }
 
+    /// <summary>
+    /// Returns a process to mode inheritance by removing its explicit rule.
+    /// </summary>
+    public void ResetAction(ProcessInfoItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+
+        var processName = item.ProcessName?.Trim();
+        if (string.IsNullOrWhiteSpace(processName))
+        {
+            return;
+        }
+
+        item.Action = ProcessAction.Proxy;
+        RemoveRules(processName);
+        RulesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private ProcessRule? FindRule(string processName)
+    {
+        foreach (var rule in Settings.ProcessRules)
+        {
+            if (string.Equals(rule.ProcessName, processName, StringComparison.OrdinalIgnoreCase))
+            {
+                return rule;
+            }
+        }
+
+        return null;
+    }
+
+    private void RemoveRules(string processName)
+    {
         // Remove every existing rule for this process name (last-write-wins,
-        // case-insensitive), then re-add only for non-default actions.
+        // case-insensitive).
         for (var i = Settings.ProcessRules.Count - 1; i >= 0; i--)
         {
             if (string.Equals(Settings.ProcessRules[i].ProcessName, processName, StringComparison.OrdinalIgnoreCase))
@@ -177,48 +215,50 @@ public partial class ProcessListViewModel : ObservableObject
                 Settings.ProcessRules.RemoveAt(i);
             }
         }
-
-        if (action != ProcessAction.Proxy)
-        {
-            Settings.ProcessRules.Add(new ProcessRule { ProcessName = processName, Action = action });
-        }
-
-        RulesChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
-    /// Copies persisted routing rules from <see cref="AppSettings.ProcessRules"/> onto
-    /// freshly materialized <see cref="ProcessInfoItem"/>s so the UI reflects saved
-    /// choices after a restart. Only items still in the default
-    /// <see cref="ProcessAction.Proxy"/> state are touched: a user's in-session
-    /// selection (which SetAction keeps in sync with <see cref="AppSettings.ProcessRules"/>)
-    /// is never overwritten, and an explicit Proxy choice removes the matching rule.
+    /// Projects the authoritative rule table onto every materialized item —
+    /// including cached items whose action may be stale after a restore. Rows
+    /// sharing a process name (different executable paths) stay consistent.
     /// </summary>
     private void ApplyPersistedRules(IEnumerable<ProcessInfoItem> snapshot)
     {
+        var byName = new Dictionary<string, ProcessAction>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rule in Settings.ProcessRules)
+        {
+            if (!string.IsNullOrWhiteSpace(rule.ProcessName))
+            {
+                byName[rule.ProcessName.Trim()] = rule.Action;
+            }
+        }
+
         foreach (var item in snapshot)
         {
-            if (item is null || item.Action != ProcessAction.Proxy || string.IsNullOrWhiteSpace(item.ProcessName))
+            if (item is null || string.IsNullOrWhiteSpace(item.ProcessName))
             {
                 continue;
             }
 
-            foreach (var rule in Settings.ProcessRules)
-            {
-                if (string.Equals(rule.ProcessName, item.ProcessName, StringComparison.OrdinalIgnoreCase))
-                {
-                    item.Action = rule.Action;
-                    break;
-                }
-            }
+            item.Action = byName.TryGetValue(item.ProcessName.Trim(), out var action)
+                ? action
+                : ProcessAction.Proxy;
+        }
+    }
+
+    /// <summary>Re-applies the persisted rules to the current items (restore hook).</summary>
+    public void ApplyRulesToItems()
+    {
+        lock (_itemsGate)
+        {
+            ApplyPersistedRules(Items);
         }
     }
 
     /// <summary>
     /// Builds the <see cref="ProcessRule"/> list consumed by
-    /// <see cref="XrayConfigBuilder.Build"/>. Only processes with an explicit
-    /// non-<see cref="ProcessAction.Proxy"/> action produce rules (Proxy is the
-    /// default "no rule" state); blank process names are skipped, duplicates are
+    /// <see cref="XrayConfigBuilder.Build"/>. Every explicit action — including
+    /// Proxy — produces a rule; blank process names are skipped, duplicates are
     /// deduped keeping the last, and the result is sorted by process name so the
     /// generated xray config is stable across refreshes. Safe to call from any thread.
     /// </summary>
@@ -233,7 +273,7 @@ public partial class ProcessListViewModel : ObservableObject
         var byName = new Dictionary<string, ProcessRule>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
         {
-            if (item is null || item.Action == ProcessAction.Proxy || string.IsNullOrWhiteSpace(item.ProcessName))
+            if (item is null || string.IsNullOrWhiteSpace(item.ProcessName))
             {
                 continue;
             }

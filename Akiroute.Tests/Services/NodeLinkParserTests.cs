@@ -89,6 +89,7 @@ public class NodeLinkParserTests
         Assert.Equal(Uuid, GetStringParam(node, "uuid"));
         Assert.Equal("0", GetStringParam(node, "alterId"));
         Assert.Equal("tls", GetStringParam(node, "security"));
+        Assert.Equal("auto", GetStringParam(node, "cipher"));
         Assert.Equal("ws", GetStringParam(node, "network"));
         Assert.Equal("none", GetStringParam(node, "headerType"));
         Assert.Equal("cdn.example.com", GetStringParam(node, "host"));
@@ -196,6 +197,83 @@ public class NodeLinkParserTests
         Assert.Equal("Alias", node.Name);
         Assert.Equal("aliaspass", GetStringParam(node, "password"));
         Assert.Equal(false, GetBoolParam(node, "insecure"));
+    }
+
+    [Fact]
+    public void Parse_Hysteria2Link_OfficialUriPathForm_Parses()
+    {
+        // The official hysteria2 URI scheme appends "/?key=value" after the
+        // port; the path separator must not break host:port parsing.
+        // (Regression: "hysteria2://auth@host:port/?sni=…" was skipped entirely.)
+        var node = Single("hysteria2://testpass123@127.0.0.1:9004/?sni=localhost#ACC-Hy2-Test");
+
+        Assert.Equal("hysteria2", node.Type);
+        Assert.Equal("127.0.0.1", node.Address);
+        Assert.Equal(9004, node.Port);
+        Assert.Equal("ACC-Hy2-Test", node.Name);
+        Assert.Equal("testpass123", GetStringParam(node, "password"));
+        Assert.Equal("localhost", GetStringParam(node, "sni"));
+    }
+
+    [Fact]
+    public void Parse_Hysteria2Link_HostPathOnly_DefaultsPort443()
+    {
+        // Host with a path but no port — the official default port applies.
+        var node = Single("hysteria2://pass@example.io/?sni=example.io#N");
+
+        Assert.Equal("hysteria2", node.Type);
+        Assert.Equal("example.io", node.Address);
+        Assert.Equal(443, node.Port);
+        Assert.Equal("example.io", GetStringParam(node, "sni"));
+    }
+
+    [Fact]
+    public void Parse_SsLink_Sip002PathBeforeQuery_Parses()
+    {
+        // SIP002 links are commonly emitted with a "/?plugin=…" suffix.
+        var node = Single($"ss://{SsUserInfo}@127.0.0.1:9001/?plugin=obfs-local#ACC-SS-Plugin");
+
+        Assert.Equal("ss", node.Type);
+        Assert.Equal("127.0.0.1", node.Address);
+        Assert.Equal(9001, node.Port);
+        Assert.Equal("aes-256-gcm", GetStringParam(node, "method"));
+        Assert.Equal("testpass123", GetStringParam(node, "password"));
+    }
+
+    [Fact]
+    public void Parse_SsLink_UserInfoBase64ContainingSlash_Parses()
+    {
+        // The path-strip must not corrupt SIP002 userinfo base64, whose
+        // alphabet legitimately contains "/".
+        var node = Single("ss://YWVzLTI1Ni1nY206cGFzcy93b3Jk@127.0.0.1:9002#SlashUser");
+
+        Assert.Equal("ss", node.Type);
+        Assert.Equal("127.0.0.1", node.Address);
+        Assert.Equal(9002, node.Port);
+        Assert.Equal("aes-256-gcm", GetStringParam(node, "method"));
+        Assert.Equal("pass/word", GetStringParam(node, "password"));
+    }
+
+    [Fact]
+    public void Parse_TrojanLink_PathBeforeQuery_Parses()
+    {
+        var node = Single("trojan://testpass123@127.0.0.1:9003/?sni=localhost#ACC-Trojan-Path");
+
+        Assert.Equal("trojan", node.Type);
+        Assert.Equal("127.0.0.1", node.Address);
+        Assert.Equal(9003, node.Port);
+        Assert.Equal("localhost", GetStringParam(node, "sni"));
+    }
+
+    [Fact]
+    public void Parse_VlessLink_PathBeforeQuery_Parses()
+    {
+        var node = Single("vless://b831381d-6324-4d53-ad4f-8cda48b30811@127.0.0.1:9005/?type=ws#ACC-Vless-Path");
+
+        Assert.Equal("vless", node.Type);
+        Assert.Equal("127.0.0.1", node.Address);
+        Assert.Equal(9005, node.Port);
+        Assert.Equal("ACC-Vless-Path", node.Name);
     }
 
     [Fact]

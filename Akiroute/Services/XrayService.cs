@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Akiroute.Helpers;
 using Akiroute.Models;
@@ -25,46 +24,61 @@ public enum XrayServiceState
 
     /// <summary>The last start attempt failed or the process crashed.</summary>
     Failed,
+
+    /// <summary>
+    /// A stop/failed start could not confirm the engine exit. The process
+    /// handle and credential-bearing config are still owned by this service and
+    /// no new start is allowed until the exit is confirmed.
+    /// </summary>
+    StopUnconfirmed,
 }
 
 /// <summary>
 /// Manages the xray-core subprocess lifecycle: launching, stdout/stderr log
-/// capture, crash detection with a tail-20 log extraction, and local inbound
-/// port resolution (plan §7.1/§7.2). Pure .NET by design — no WinUI or
-/// DispatcherQueue — so it can be consumed from the x64 test host; view models
-/// (Phase 5) subscribe to <see cref="LogReceived"/> / <see cref="StateChanged"/>
-/// and marshal to the UI thread themselves.
+/// capture, crash detection, and local inbound port resolution. Pure .NET by
+/// design — no WinUI or DispatcherQueue — so it can be consumed from the x64
+/// test host; view models subscribe to <see cref="LogReceived"/> /
+/// <see cref="StateChanged"/> / <see cref="SnapshotChanged"/> and marshal to
+/// the UI thread themselves.
 /// </summary>
 public sealed class XrayService : IDisposable
 {
-    /// <summary>Maximum number of recent log lines kept for the crash tail.</summary>
+    /// <summary>Maximum number of recent log lines kept for the crash tail ring.</summary>
     // Internal (not private) so the test assembly can size its assertions
     // against the real capacity via InternalsVisibleTo instead of hardcoding.
     internal const int LogRingCapacity = 500;
 
-    /// <summary>Hard ceiling for the startup readiness probe.</summary>
+    /// <summary>Maximum lines included in a crash summary.</summary>
+    private const int CrashSummaryLines = 20;
+
+    /// <summary>Maximum characters included in a crash summary.</summary>
+    private const int CrashSummaryChars = 4000;
+
     private const int ReadinessTimeoutMs = 3000;
-
-    /// <summary>Poll interval of the readiness probe.</summary>
     private const int ReadinessPollMs = 300;
-
-    /// <summary>Per-attempt connect timeout used by the readiness probe.</summary>
     private const int ProbeConnectTimeoutMs = 200;
 
     /// <summary>Serializes start/stop so concurrent lifecycle calls never race.</summary>
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
-    /// <summary>Guards the mutable state: ring buffer, process reference, flags.</summary>
+    /// <summary>Guards the mutable state: ring buffer, process reference, snapshot.</summary>
     private readonly object _gate = new();
 
-    /// <summary>Ring buffer holding the last <see cref="LogRingCapacity"/> log lines.</summary>
+    /// <summary>Serializes snapshot publication so notifications follow revision order.</summary>
+    private readonly object _notifyGate = new();
+
     private readonly Queue<string> _recentLogs = new(LogRingCapacity);
+    private readonly IEngineProcessFactory _processFactory;
 
     private readonly string _xrayExePath;
     private readonly string _configTempPath;
     private readonly string _rulesDir;
 
-    private Process? _process;
+    private IEngineProcess? _process;
+    private long _generation;
+    private long _revision;
+    private long _lastNotifiedRevision;
+    private EngineStateSnapshot _snapshot = new(0, 0, XrayServiceState.Stopped, false, false, 0, 0, null);
     private bool _stopping;
     private bool _disposed;
 
@@ -74,7 +88,34 @@ public sealed class XrayService : IDisposable
     /// <summary>Raised whenever the service transitions between lifecycle states.</summary>
     public event EventHandler<XrayServiceState>? StateChanged;
 
-    /// <summary>True while the xray process is running and considered healthy.</summary>
+    /// <summary>Raised with the committed snapshot, in revision order.</summary>
+    public event EventHandler<EngineStateSnapshot>? SnapshotChanged;
+
+    /// <summary>PID of the process this service still owns, or null.</summary>
+    public int? OwnedProcessId
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _process is null ? null : GetIdSafely(_process);
+            }
+        }
+    }
+
+    /// <summary>Latest committed lifecycle snapshot.</summary>
+    public EngineStateSnapshot State
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _snapshot;
+            }
+        }
+    }
+
+    /// <summary>True while the engine is healthy and considered running.</summary>
     public bool IsRunning { get; private set; }
 
     /// <summary>The loopback port the SOCKS inbound is bound to (0 before a successful start).</summary>
@@ -87,21 +128,34 @@ public sealed class XrayService : IDisposable
     public int ExitCode { get; private set; }
 
     /// <summary>
-    /// Tail-20 log excerpt (or a failure reason) set when the process crashes or
-    /// a start attempt fails; consumed by the UI crash dialog.
+    /// Tail excerpt (or a failure reason) set when the process crashes or a
+    /// start attempt fails; consumed by the UI crash dialog.
     /// </summary>
     public string? LastCrashSummary { get; private set; }
 
     /// <summary>
-    /// Creates a new xray process manager.
+    /// Test seam: replaces the TCP readiness probe with a controllable result.
+    /// Production never sets this.
+    /// </summary>
+    internal Func<int, CancellationToken, Task<bool>>? ReadinessProbeForTests { get; set; }
+
+    /// <summary>
+    /// Creates a new xray process manager using the production process adapter.
     /// </summary>
     /// <param name="xrayExePath">Path to xray.exe; defaults to <see cref="AppPaths.XrayExe"/>.</param>
     /// <param name="configTempPath">Path to write the per-start config file; defaults to <see cref="AppPaths.XrayConfigTemp"/>.</param>
     public XrayService(string? xrayExePath = null, string? configTempPath = null)
+        : this(xrayExePath, configTempPath, new SystemEngineProcessFactory())
+    {
+    }
+
+    /// <summary>Creates the service with an injectable process factory (test seam).</summary>
+    internal XrayService(string? xrayExePath, string? configTempPath, IEngineProcessFactory processFactory)
     {
         _xrayExePath = xrayExePath ?? AppPaths.XrayExe;
         _configTempPath = configTempPath ?? AppPaths.XrayConfigTemp;
         _rulesDir = AppPaths.RulesDir;
+        _processFactory = processFactory ?? throw new ArgumentNullException(nameof(processFactory));
     }
 
     /// <summary>
@@ -174,8 +228,8 @@ public sealed class XrayService : IDisposable
     /// Rotates the xray access/error logs when they exceed
     /// <paramref name="maxBytes"/> (single ".old" generation, same policy as
     /// <see cref="AppLogger"/>). The engine appends without bound, so without
-    /// this the access log — which is also the throughput sample source —
-    /// grows forever. Never throws.
+    /// this the access log — which is also the activity sample source — grows
+    /// forever. Never throws.
     /// </summary>
     public static void RotateEngineLogs(long maxBytes = 2 * 1024 * 1024)
     {
@@ -232,7 +286,8 @@ public sealed class XrayService : IDisposable
     /// Starts the xray subprocess for the given node: resolves a free local port,
     /// builds and atomically writes the config, launches the process, and probes
     /// until the SOCKS inbound listens (bounded by a hard 3s timeout and the
-    /// cancellation token). Idempotent: returns false when already running.
+    /// cancellation token). Returns false when already running or when a
+    /// previously owned process's exit is still unconfirmed.
     /// </summary>
     /// <returns>True when the process is running and the inbound is reachable.</returns>
     public async Task<bool> StartAsync(
@@ -268,10 +323,8 @@ public sealed class XrayService : IDisposable
     /// Stops the xray subprocess if one is running. Kills the process tree and
     /// waits for it to actually exit (bounded by a second-chance kill), then
     /// transitions to <see cref="XrayServiceState.Stopped"/> — or
-    /// <see cref="XrayServiceState.Failed"/> when the exit could not be
-    /// confirmed. A no-op (returns true) when nothing is running. The stop
-    /// COMPLETES once started: <paramref name="cancellationToken"/> cannot
-    /// abandon the kill/cleanup sequence.
+    /// <see cref="XrayServiceState.StopUnconfirmed"/> when the exit could not be
+    /// confirmed. A no-op (returns true) when nothing is running.
     /// </summary>
     /// <returns>True when no engine is running afterwards; false when the
     /// engine's exit could not be confirmed.</returns>
@@ -296,7 +349,7 @@ public sealed class XrayService : IDisposable
         _lifecycleLock.Wait();
         try
         {
-            Process? process;
+            IEngineProcess? process;
             lock (_gate)
             {
                 if (_disposed)
@@ -311,31 +364,27 @@ public sealed class XrayService : IDisposable
             if (process is not null)
             {
                 TryKill(process);
-                var exited = false;
-                try
-                {
-                    exited = process.WaitForExit(2000);
-                }
-                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-                {
-                    // The process was already reaped; nothing more to wait for.
-                    exited = true;
-                }
+                var exited = process.HasExited
+                             || process.WaitForExitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).GetAwaiter().GetResult();
+                exited = exited || process.HasExited;
 
-                exited = exited || HasExitedSafely(process);
                 if (exited)
                 {
-                    CleanupProcess(process);
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_process, process))
+                        {
+                            _process = null;
+                        }
+                    }
+                    process.Dispose();
                     DeleteConfigTemp();
                 }
                 else
                 {
                     // Exit unconfirmed: keep the handle AND the credential-bearing
-                    // config — deleting either would strand a possibly live engine
-                    // (no reference for a retry kill, no config to know it ran
-                    // with). The Exited handler reaps the handle if the process
-                    // does exit later; the OS reclaims the rest.
-                    AppLogger.Error($"[XrayService] Dispose: engine exit unconfirmed after kill (pid={GetPidSafely(process)}); handle and temp config kept");
+                    // config — deleting either would strand a possibly live engine.
+                    AppLogger.Error($"[XrayService] Dispose: engine exit unconfirmed after kill (pid={GetIdSafely(process)}); handle and temp config kept");
                 }
             }
             else
@@ -345,7 +394,10 @@ public sealed class XrayService : IDisposable
                 DeleteConfigTemp();
             }
 
-            IsRunning = false;
+            lock (_gate)
+            {
+                IsRunning = false;
+            }
         }
         finally
         {
@@ -386,33 +438,27 @@ public sealed class XrayService : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed)
+            // An owned process — healthy or with an unconfirmed exit — blocks
+            // every new start. Writing a new config or overwriting _process
+            // would strand that engine.
+            if (_disposed || _process is not null || IsRunning)
             {
                 return false;
             }
         }
 
-        if (IsRunning)
-        {
-            return false;
-        }
-
         AppPaths.EnsureDirectories();
         // The engine appends to its logs forever — trim oversized files before
-        // this run appends more (also keeps the throughput sample source sane).
+        // this run appends more (also keeps the activity sample source sane).
         RotateEngineLogs();
 
-        // Resolve the local inbound ports (3333..3360 window by default, plan
-        // §7.1). SOCKS and HTTP need consecutive free ports, so a free pair is
-        // probed.
         var localPort = PortFinder.FindFreePortPair(preferredPort, 28);
         if (localPort == 0)
         {
-            SetFailed("No free port pair", 0);
+            FailStart("No free port pair", 0);
             return false;
         }
 
-        // Build the config document (JsonObject serializes natively, AOT-safe).
         JsonObject config;
         try
         {
@@ -420,24 +466,23 @@ public sealed class XrayService : IDisposable
         }
         catch (Exception ex) when (ex is ArgumentException)
         {
-            SetFailed($"Config build failed: {ex.Message}", 0);
+            FailStart($"Config build failed: {ex.Message}", 0);
             return false;
         }
 
-        // Atomically persist the config (tmp file + move, same pattern as SettingsService).
         try
         {
             WriteConfigAtomically(config);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            SetFailed($"Failed to write config: {ex.Message}", 0);
+            FailStart($"Failed to write config: {ex.Message}", 0);
             return false;
         }
 
         if (!File.Exists(_xrayExePath))
         {
-            SetFailed("xray.exe not found", 0);
+            FailStart("xray.exe not found", 0);
             return false;
         }
 
@@ -455,52 +500,48 @@ public sealed class XrayService : IDisposable
         startInfo.ArgumentList.Add(_configTempPath);
         startInfo.Environment["XRAY_LOCATION_ASSET"] = _rulesDir;
 
-        var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        process.OutputDataReceived += OnOutputDataReceived;
-        process.ErrorDataReceived += OnOutputDataReceived;
-
+        var process = _processFactory.Create();
+        long generation;
+        EngineStateSnapshot starting;
         lock (_gate)
         {
+            generation = ++_generation;
             _process = process;
             _stopping = false;
-            // Crash summaries must reflect THIS run only; drop the previous
-            // run's log lines before the new engine starts emitting.
+            // Crash summaries must reflect THIS run only.
             _recentLogs.Clear();
-            // Subscribe BEFORE Start(): a process that dies within the start
-            // call must still raise Exited and be reaped.
-            process.Exited += OnProcessExited;
+            LocalPort = 0;
+            starting = CommitLocked(XrayServiceState.Starting, null, 0);
         }
-        SetState(XrayServiceState.Starting);
+        // Subscribe with the captured generation: output and exit events from an
+        // older process can never mutate a newer run's state or logs.
+        process.Exited += (_, _) => OnProcessExited(process, generation);
+        process.OutputLine += (_, line) => OnProcessOutput(generation, line);
+        Publish(starting);
 
         try
         {
-            if (!process.Start())
+            if (!process.Start(startInfo))
             {
-                CleanupProcess(process);
-                SetFailed("Failed to start xray process", 0);
+                AbandonFailedProcess(process, generation, "Failed to start xray process", 0);
                 return false;
             }
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
         {
-            CleanupProcess(process);
-            SetFailed($"Failed to start xray process: {ex.Message}", 0);
+            AbandonFailedProcess(process, generation, $"Failed to start xray process: {ex.Message}", 0);
             return false;
         }
 
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+        process.BeginOutputRead();
 
-        var ready = await ProbeReadinessAsync(process, localPort, cancellationToken).ConfigureAwait(false);
-        if (ready && HasExitedSafely(process))
+        var ready = ReadinessProbeForTests is not null
+            ? await ReadinessProbeForTests(localPort, cancellationToken).ConfigureAwait(false)
+            : await ProbeReadinessAsync(process, localPort, cancellationToken).ConfigureAwait(false);
+
+        if (ready && process.HasExited)
         {
-            // The inbound answered but the engine already exited (crashed
-            // right after binding): report the crash instead of Running.
             ready = false;
-            if (string.IsNullOrEmpty(LastCrashSummary))
-            {
-                LastCrashSummary = "xray exited immediately after becoming ready";
-            }
         }
 
         if (!ready)
@@ -514,144 +555,187 @@ public sealed class XrayService : IDisposable
                 }
             }
 
-            // Kill and reap with BOUNDED waits — TryKill is best-effort, so an
-            // unkillable engine must not hang StartAsync forever. When the exit
-            // cannot be confirmed, keep the process handle AND the config: the
-            // engine may still be alive, and a later Stop/Dispose must be able
-            // to retry the kill through the same handle.
-            var confirmed = HasExitedSafely(process);
+            // Bounded waits: an unkillable engine must not hang StartAsync.
+            var confirmed = process.HasExited;
             if (!confirmed)
             {
                 TryKill(process);
-                confirmed = await WaitForExitBoundedAsync(process, TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-                if (!confirmed && !HasExitedSafely(process))
+                confirmed = await process.WaitForExitAsync(TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
+                if (!confirmed && !process.HasExited)
                 {
                     TryKill(process);
-                    confirmed = await WaitForExitBoundedAsync(process, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                    confirmed = confirmed || HasExitedSafely(process);
+                    confirmed = await process.WaitForExitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
+                    confirmed = confirmed || process.HasExited;
                 }
             }
 
             if (confirmed)
             {
-                // The engine never became ready — drop the credential-bearing
-                // config and release the process object (OnProcessExited also
-                // cleans up when its event fires; instance-scoped cleanup makes
-                // the second call a no-op).
-                DeleteConfigTemp();
-                CleanupProcess(process);
-
-                if (cancelled)
+                EngineStateSnapshot? committed = null;
+                lock (_gate)
                 {
-                    IsRunning = false;
-                    SetState(XrayServiceState.Stopped);
+                    if (ReferenceEquals(_process, process) && generation == _generation)
+                    {
+                        _process = null;
+                        LocalPort = 0;
+                        var summary = cancelled
+                            ? null
+                            : _snapshot.Error ?? "xray did not become ready within the timeout";
+                        committed = CommitLocked(
+                            cancelled ? XrayServiceState.Stopped : XrayServiceState.Failed,
+                            summary,
+                            _snapshot.ExitCode);
+                    }
                 }
-                else if (string.IsNullOrEmpty(LastCrashSummary))
+
+                if (committed is not null)
                 {
-                    // The Exited handler extracts the real tail-20 when it fires;
-                    // this generic message covers the process-still-alive case.
-                    LastCrashSummary = "xray did not become ready within the timeout";
-                    SetState(XrayServiceState.Failed);
+                    process.Dispose();
+                    DeleteConfigTemp();
+                    Publish(committed);
+                }
+
+                return false;
+            }
+
+            EngineStateSnapshot? unconfirmed = null;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_process, process) && generation == _generation)
+                {
+                    LocalPort = 0;
+                    unconfirmed = CommitLocked(
+                        XrayServiceState.StopUnconfirmed,
+                        "xray did not exit after a failed start",
+                        _snapshot.ExitCode);
                 }
             }
-            else
+
+            if (unconfirmed is not null)
             {
-                // Never claim Stopped while the engine may still be running.
-                IsRunning = false;
-                LastCrashSummary = "xray did not exit after a failed start";
-                AppLogger.Warn($"[XrayService] Failed-start cleanup unconfirmed; engine kept for retry (pid={GetPidSafely(process)})");
-                SetState(XrayServiceState.Failed);
+                Publish(unconfirmed);
+                AppLogger.Warn($"[XrayService] Failed-start cleanup unconfirmed; engine kept for retry (pid={GetIdSafely(process)})");
             }
 
             return false;
         }
 
-        // Final commit under the gate: only THIS run's process — still the
-        // registered reference and still alive at commit time — may publish
-        // Running. Otherwise the process exited right after readiness, and
-        // OnProcessExited owns the outcome (crash summary + Failed); letting
-        // Start overwrite that would leave the UI showing Running for a dead
-        // engine.
-        bool running;
+        // Final commit under the gate: only THIS run's process — still owned and
+        // alive at commit time — may publish Running. Otherwise the process
+        // exited right after readiness, and OnProcessExited owns the outcome.
+        EngineStateSnapshot? running = null;
         lock (_gate)
         {
-            running = ReferenceEquals(_process, process) && !HasExitedSafely(process);
-            if (running)
+            if (ReferenceEquals(_process, process) && generation == _generation && !process.HasExited)
             {
-                IsRunning = true;
-                LastCrashSummary = null;
                 LocalPort = localPort;
+                running = CommitLocked(XrayServiceState.Running, null, 0);
             }
         }
 
-        if (!running)
+        if (running is null)
         {
             return false;
         }
 
-        SetState(XrayServiceState.Running);
+        Publish(running);
         return true;
     }
 
     private async Task<bool> StopCoreAsync()
     {
-        Process? process;
+        IEngineProcess? process = null;
+        long generation = 0;
+        EngineStateSnapshot? idleCommit = null;
+
         lock (_gate)
         {
             if (_process is null)
             {
-                if (IsRunning)
+                if (_snapshot.State != XrayServiceState.Stopped)
                 {
-                    IsRunning = false;
-                    SetState(XrayServiceState.Stopped);
+                    LocalPort = 0;
+                    idleCommit = CommitLocked(XrayServiceState.Stopped, null, _snapshot.ExitCode);
                 }
-                return true;
             }
-            _stopping = true;
-            process = _process;
+            else
+            {
+                _stopping = true;
+                process = _process;
+                generation = _generation;
+            }
+        }
+
+        if (process is null)
+        {
+            if (idleCommit is not null)
+            {
+                Publish(idleCommit);
+            }
+            return true;
         }
 
         TryKill(process);
 
-        // Kill() returning does not mean the OS has reaped the process — wait
-        // for the real exit WITHOUT honoring any cancellation token, bounded
-        // by a timeout and a second-chance kill for a wedged engine.
-        var exited = await WaitForExitBoundedAsync(process, TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-
-        if (!exited && !HasExitedSafely(process))
+        var exited = await process.WaitForExitAsync(TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
+        if (!exited && !process.HasExited)
         {
             TryKill(process);
-            exited = await WaitForExitBoundedAsync(process, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            exited = await process.WaitForExitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
         }
-
-        exited = exited || HasExitedSafely(process);
+        exited = exited || process.HasExited;
 
         if (exited)
         {
-            CleanupProcess(process);
-            DeleteConfigTemp();
-            IsRunning = false;
-            LocalPort = 0;
-            LastCrashSummary = null;
-            SetState(XrayServiceState.Stopped);
-        }
-        else
-        {
-            // The engine exit could not be confirmed — never claim Stopped.
-            // Keep the process reference AND the credential-bearing config:
-            // the engine may still be alive, and a later Stop/Dispose must be
-            // able to retry the kill through the same handle.
-            IsRunning = false;
-            LastCrashSummary = "xray did not exit after a stop request";
-            AppLogger.Warn($"[XrayService] Stop unconfirmed; engine kept for retry (pid={GetPidSafely(process)})");
-            SetState(XrayServiceState.Failed);
+            EngineStateSnapshot? completed = null;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_process, process) && generation == _generation)
+                {
+                    _process = null;
+                    LocalPort = 0;
+                    completed = CommitLocked(XrayServiceState.Stopped, null, _snapshot.ExitCode);
+                }
+            }
+
+            if (completed is not null)
+            {
+                process.Dispose();
+                DeleteConfigTemp();
+                Publish(completed);
+                return true;
+            }
+
+            // The exit handler already cleaned this generation up.
+            var owned = State.HasOwnedProcess;
+            return !owned;
         }
 
-        return exited;
+        EngineStateSnapshot? retained = null;
+        lock (_gate)
+        {
+            if (ReferenceEquals(_process, process) && generation == _generation)
+            {
+                LocalPort = 0;
+                retained = CommitLocked(
+                    XrayServiceState.StopUnconfirmed,
+                    "xray did not exit after a stop request",
+                    _snapshot.ExitCode);
+            }
+        }
+
+        if (retained is not null)
+        {
+            Publish(retained);
+            AppLogger.Warn($"[XrayService] Stop unconfirmed; engine kept for retry (pid={GetIdSafely(process)})");
+            return false;
+        }
+
+        return !State.HasOwnedProcess;
     }
 
     /// <summary>Best-effort PID read for diagnostics; -1 when unavailable.</summary>
-    private static int GetPidSafely(Process process)
+    private static int GetIdSafely(IEngineProcess process)
     {
         try
         {
@@ -664,53 +748,15 @@ public sealed class XrayService : IDisposable
     }
 
     /// <summary>
-    /// Peeks at the process state while the process object may be reaped by the
-    /// Exited handler concurrently.
-    /// </summary>
-    private static bool HasExitedSafely(Process process)
-    {
-        try
-        {
-            return process.HasExited;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-            return true;
-        }
-    }
-
-    /// <summary>
-    /// Waits for the process to exit for at most <paramref name="timeout"/>,
-    /// never honoring a cancellation token (a stop in progress must finish)
-    /// and never throwing when the Exited handler reaps the process first.
-    /// Returns true only when the exit was observed.
-    /// </summary>
-    private static async Task<bool> WaitForExitBoundedAsync(Process process, TimeSpan timeout)
-    {
-        try
-        {
-            var waitTask = process.WaitForExitAsync(CancellationToken.None);
-            var completed = await Task.WhenAny(waitTask, Task.Delay(timeout)).ConfigureAwait(false);
-            return completed == waitTask;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-            // The Exited handler already disposed/reaped the process.
-            return true;
-        }
-    }
-
-    /// <summary>
     /// Polls the process for up to <see cref="ReadinessTimeoutMs"/>: the probe
     /// succeeds as soon as a TCP connect to the SOCKS inbound succeeds, and fails
-    /// immediately when the process exits. Cancellation and the hard timeout both
-    /// return false without hanging.
+    /// immediately when the process exits.
     /// </summary>
-    private async Task<bool> ProbeReadinessAsync(Process process, int localPort, CancellationToken cancellationToken)
+    private async Task<bool> ProbeReadinessAsync(IEngineProcess process, int localPort, CancellationToken cancellationToken)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(ReadinessTimeoutMs);
 
-        while (!HasExitedSafely(process))
+        while (!process.HasExited)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -757,19 +803,27 @@ public sealed class XrayService : IDisposable
         }
     }
 
-    /// <summary>Handles process exit: extracts the exit code and, unless the stop
-    /// was user-requested, records the tail-20 log excerpt as a crash summary.</summary>
-    private void OnProcessExited(object? sender, EventArgs e)
+    private void OnProcessOutput(long generation, string line)
     {
-        var process = (Process?)sender;
-        if (process is null)
-        {
-            return;
-        }
-
         lock (_gate)
         {
-            if (!ReferenceEquals(_process, process))
+            // Output from an older generation must not pollute the new crash tail.
+            if (generation != _generation)
+            {
+                return;
+            }
+        }
+
+        AppendLogLine(line);
+    }
+
+    /// <summary>Handles process exit: extracts the exit code and, unless the stop
+    /// was user-requested, records the bounded crash tail as the summary.</summary>
+    private void OnProcessExited(IEngineProcess process, long generation)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_process, process) || generation != _generation)
             {
                 // An older process exited after a newer one was started; ignore it.
                 return;
@@ -777,50 +831,56 @@ public sealed class XrayService : IDisposable
         }
 
         // Drain the async output readers so the crash tail is complete.
-        try
-        {
-            process.WaitForExit(150);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-        }
+        process.WaitForOutputDrain(150);
 
         var exitCode = ReadExitCode(process);
+        EngineStateSnapshot? committed;
+        string? summary;
         bool wasStopping;
         lock (_gate)
         {
-            // Re-check identity AFTER the wait: Stop may have reaped this
-            // process and a newer Start registered a different one meanwhile —
-            // this callback must then not touch the new run's state.
-            if (!ReferenceEquals(_process, process))
+            // Re-check identity AFTER the wait: a newer run may have started.
+            if (!ReferenceEquals(_process, process) || generation != _generation)
             {
                 return;
             }
-            // Read the stop intent at commit time: a stop that began while
-            // draining the output counts as a clean stop.
+
             wasStopping = _stopping;
-            ExitCode = exitCode;
-            IsRunning = false;
+            _process = null;
+            LocalPort = 0;
+            summary = wasStopping ? null : BuildCrashSummary(exitCode);
+            committed = CommitLocked(
+                wasStopping ? XrayServiceState.Stopped : XrayServiceState.Failed,
+                summary,
+                exitCode);
         }
 
-        if (wasStopping)
+        process.Dispose();
+        DeleteConfigTemp();
+        Publish(committed);
+
+        if (!wasStopping)
         {
-            CleanupProcess(process);
-            SetState(XrayServiceState.Stopped);
-        }
-        else
-        {
-            var tail = string.Join(Environment.NewLine, SnapshotLogs());
-            LastCrashSummary = string.IsNullOrWhiteSpace(tail)
-                ? $"xray exited unexpectedly (code {exitCode})"
-                : tail;
-            AppLogger.Error($"xray crashed (code {exitCode}): {LastCrashSummary}");
-            CleanupProcess(process);
-            SetState(XrayServiceState.Failed);
+            AppLogger.Error($"xray crashed (code {exitCode}): {summary}");
         }
     }
 
-    private static int ReadExitCode(Process process)
+    private string BuildCrashSummary(int exitCode)
+    {
+        var lines = SnapshotLogs();
+        var start = Math.Max(0, lines.Length - CrashSummaryLines);
+        var text = string.Join(Environment.NewLine, lines.Skip(start));
+        if (text.Length > CrashSummaryChars)
+        {
+            text = text[^CrashSummaryChars..];
+        }
+
+        return string.IsNullOrWhiteSpace(text)
+            ? $"xray exited unexpectedly (code {exitCode})"
+            : text;
+    }
+
+    private static int ReadExitCode(IEngineProcess process)
     {
         try
         {
@@ -829,14 +889,6 @@ public sealed class XrayService : IDisposable
         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
             return -1;
-        }
-    }
-
-    private void OnOutputDataReceived(object? sender, DataReceivedEventArgs e)
-    {
-        if (!string.IsNullOrEmpty(e.Data))
-        {
-            AppendLogLine(e.Data);
         }
     }
 
@@ -856,8 +908,6 @@ public sealed class XrayService : IDisposable
 
         var tmpPath = fullPath + ".tmp";
         // ToJsonString() writes the DOM directly — reflection-free and AOT-safe.
-        // The previous JsonSerializer.Serialize<JsonObject>(...) call tripped
-        // IL3050/IL2026 under Native AOT (reflection-based metadata lookup).
         var json = config.ToJsonString();
 
         try
@@ -884,65 +934,81 @@ public sealed class XrayService : IDisposable
     }
 
     /// <summary>Kills the process tree, tolerating an already-exited process.</summary>
-    private static void TryKill(Process? process)
-    {
-        if (process is null)
-        {
-            return;
-        }
+    private static void TryKill(IEngineProcess process) => process.KillTree();
 
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or Win32Exception or NotSupportedException)
-        {
-            // The process already exited or cannot be killed; nothing more to do.
-        }
+    /// <summary>Commits a snapshot; the caller must hold <see cref="_gate"/>.</summary>
+    private EngineStateSnapshot CommitLocked(XrayServiceState state, string? error, int exitCode)
+    {
+        _snapshot = new EngineStateSnapshot(
+            _generation,
+            ++_revision,
+            state,
+            _process is not null,
+            state == XrayServiceState.Running,
+            LocalPort,
+            exitCode,
+            error);
+
+        IsRunning = _snapshot.IsRunning;
+        ExitCode = exitCode;
+        LastCrashSummary = error;
+        return _snapshot;
     }
 
     /// <summary>
-    /// Disposes the process object and drops the reference — but ONLY when the
-    /// stored reference is still <paramref name="expected"/>. Instance-scoped
-    /// cleanup: a stale Exited callback from a previous process must never
-    /// reap the current run's process (which a newer StartAsync has since
-    /// registered).
+    /// Publishes a committed snapshot outside <see cref="_gate"/>. Revision order
+    /// is enforced: a late publisher whose snapshot is older than the last
+    /// delivered one is dropped, so consumers never see Running after Failed.
     /// </summary>
-    private void CleanupProcess(Process? expected)
+    private void Publish(EngineStateSnapshot snapshot)
     {
-        Process? process;
-        lock (_gate)
+        lock (_notifyGate)
         {
-            if (!ReferenceEquals(_process, expected))
+            if (snapshot.Revision <= _lastNotifiedRevision)
             {
                 return;
             }
-            process = _process;
-            _process = null;
+
+            _lastNotifiedRevision = snapshot.Revision;
+            StateChanged?.Invoke(this, snapshot.State);
+            SnapshotChanged?.Invoke(this, snapshot);
         }
-        process?.Dispose();
     }
 
-    private void SetFailed(string summary, int exitCode)
+    /// <summary>Reports an early start failure and releases the credential config.</summary>
+    private void FailStart(string summary, int exitCode)
     {
+        EngineStateSnapshot committed;
         lock (_gate)
         {
-            IsRunning = false;
-            LastCrashSummary = summary;
-            ExitCode = exitCode;
+            LocalPort = 0;
+            committed = CommitLocked(XrayServiceState.Failed, summary, exitCode);
         }
-        // Every SetFailed call site follows a failed start or an engine crash:
-        // the generated config is not needed by any live process.
+
         DeleteConfigTemp();
-        SetState(XrayServiceState.Failed);
+        Publish(committed);
     }
 
-    private void SetState(XrayServiceState state)
+    /// <summary>Reaps a process that never started (Start returned false/threw).</summary>
+    private void AbandonFailedProcess(IEngineProcess process, long generation, string summary, int exitCode)
     {
-        StateChanged?.Invoke(this, state);
+        EngineStateSnapshot? committed = null;
+        lock (_gate)
+        {
+            if (ReferenceEquals(_process, process) && generation == _generation)
+            {
+                _process = null;
+                LocalPort = 0;
+                committed = CommitLocked(XrayServiceState.Failed, summary, exitCode);
+            }
+        }
+
+        process.Dispose();
+        if (committed is not null)
+        {
+            DeleteConfigTemp();
+            Publish(committed);
+        }
     }
 
     private string[] SnapshotLogs()

@@ -26,29 +26,28 @@ public static class DispatcherHelper
     /// </summary>
     public static void RunOnUiThread(Action action)
     {
+        if (!TryRunOnUiThread(action))
+        {
+            // The queue is shutting down. Never execute UI work inline on a
+            // worker thread — dropping the update is safer than cross-thread
+            // mutation of bound XAML state.
+            AppLogger.Warn("[DispatcherHelper] TryEnqueue failed (queue shutting down); UI update dropped.");
+        }
+    }
+
+    /// <summary>
+    /// Attempts to run <paramref name="action"/> on the UI thread. Returns false
+    /// when the dispatcher is shutting down; the action is then not executed.
+    /// </summary>
+    public static bool TryRunOnUiThread(Action action)
+    {
         var queue = _queue;
-        if (queue is null)
+        if (queue is null || queue.HasThreadAccess)
         {
             action();
-            return;
+            return true;
         }
 
-        if (queue.HasThreadAccess)
-        {
-            action();
-            return;
-        }
-
-        // Capture the enqueue result; when the dispatcher queue is shutting down
-        // TryEnqueue returns false. The enqueued actions are usually lightweight
-        // UI property updates (SetProperty on ObservableObject), so running them
-        // inline is preferred over silently dropping state transitions during
-        // shutdown. Inline execution can still touch bound collections from a
-        // non-UI thread during teardown; the log warning marks that window.
-        if (!queue.TryEnqueue(() => action()))
-        {
-            AppLogger.Warn("[DispatcherHelper] TryEnqueue failed (queue shutting down); executing action inline.");
-            action();
-        }
+        return queue.TryEnqueue(() => action());
     }
 }

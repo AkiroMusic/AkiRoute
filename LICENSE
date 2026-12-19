@@ -1,10 +1,10 @@
-# Akiroute Non-Commercial Educational License (专有 / Proprietary)
+# AkiRoute Non-Commercial Educational License (专有 / Proprietary)
 
 Copyright © 2026 Akiro. All rights reserved.
 
 > **中文摘要 (Chinese Summary)**: 本软件为 **Akiro** 的专有作品，**保留所有权利**。
 > 本软件仅用于**个人学习、学术研究与技术交流**。**严禁**任何商业使用、盈利、
-> 再分发、复制、修改后发布或用于生产环境。
+> 再分发、复制、修改后发布或用于生产环境。GitHub fork 与 Release 下载豁免见第 3 条。
 
 ---
 
@@ -22,6 +22,21 @@ following conditions:
 - Academic research and technical exchange.
 - Non-commercial, local evaluation and testing of the software.
 
+### 2. Permitted Download & Fork (下载与 fork 豁免)
+
+Notwithstanding Section 3 (Prohibited Use), the following are **expressly
+permitted** without prior written permission, for non-commercial learning
+purposes only:
+
+- **Downloading** the published packages from the project's GitHub Releases
+  (including the `.sha256` digest sidecars) and running them locally.
+- **Forking** this repository via the GitHub fork feature, so that the forked
+  copy (source code and its history) is held in the fork owner's GitHub
+  account for personal study. A fork does not grant any right to redistribute
+  the software outside GitHub or to publish derived works.
+
+### 3. Prohibited Use (禁止以下行为)
+
 ### 2. Prohibited Use (禁止以下行为)
 
 The Licensee **may not**, without the prior written permission of the copyright
@@ -37,7 +52,7 @@ holder **Akiro**:
   to the public.
 - Remove, alter, or obscure any copyright, trademark, or license notices.
 
-### 3. No Warranty (无担保)
+### 4. No Warranty (无担保)
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
@@ -46,7 +61,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-### 4. Legal Disclaimer (法律免责)
+### 5. Legal Disclaimer (法律免责)
 
 This project is provided **for learning and communication purposes only**. The
 author assumes **no responsibility** for any direct or indirect consequences
@@ -62,14 +77,20 @@ comply with your local laws before use.**
 **第 1 条 许可用途**：仅允许将本软件用于个人学习、学术研究与技术交流，以及
 非商业的本地运行测试。
 
-**第 2 条 禁止行为**：未经版权人 **Akiro** 书面许可，不得将本软件（全部或
+**第 2 条 下载与 fork 豁免**：尽管有第 3 条的限制，以下行为**明确豁免**、
+无需事先书面许可，且仅限非商业学习目的：通过项目 GitHub Releases 下载已发布
+的安装包（含 `.sha256` 摘要校验文件）并在本地运行；通过 GitHub fork 功能将本
+仓库复制到 fork 持有者的 GitHub 账户下用于个人研究。fork 不授予在 GitHub 之外
+再分发本软件或发布衍生作品的权利。
+
+**第 3 条 禁止行为**：未经版权人 **Akiro** 书面许可，不得将本软件（全部或
 部分）用于任何商业用途或牟利；不得向任何第三方再分发、发布、托管或再许可；
 不得复制、修改、衍生并发布本软件（无论以何种许可证）；不得使用本软件提供
 面向公众的代理服务；不得移除或篡改版权声明。
 
-**第 3 条 无担保**：本软件按"现状"提供，不附带任何明示或暗示的担保。作者
+**第 4 条 无担保**：本软件按"现状"提供，不附带任何明示或暗示的担保。作者
 与版权持有人不对任何因使用本软件而产生的索赔、损害或责任负责。
 
-**第 4 条 法律免责**：本项目仅供学习与交流使用，作者不对使用本软件产生的
+**第 5 条 法律免责**：本项目仅供学习与交流使用，作者不对使用本软件产生的
 任何直接或间接后果承担责任。使用者须自行遵守所在地法律法规。**代理相关
 技术在某些司法辖区可能受到限制，使用前请自行核实并遵守当地法律。**

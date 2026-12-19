@@ -231,18 +231,17 @@ public class XrayConfigBuilderTests
         // Act.
         var config = XrayConfigBuilder.Build(node, Array.Empty<ProcessRule>(), LocalPort, ProxyMode.Global);
 
-        // Assert: engine "hysteria" outbound (version 2) — auth/obfs in
-        // settings, TLS terminates via streamSettings; insecure is dropped
-        // (the engine removed allowInsecure).
+        // Assert: engine "hysteria" outbound (version 2) with the pinned
+        // transport contract — auth in hysteriaSettings, salamander in
+        // finalmask.udp; insecure is dropped (the engine removed allowInsecure).
         var outbound = config["outbounds"]![0]!;
         Assert.Equal("hysteria", outbound["protocol"]!.GetValue<string>());
         var settings = outbound["settings"]!;
         Assert.Equal(2, settings["version"]!.GetValue<int>());
         Assert.Equal("example.com", settings["address"]!.GetValue<string>());
         Assert.Equal(8443, settings["port"]!.GetValue<int>());
-        Assert.Equal("authpass", settings["auth"]!.GetValue<string>());
-        Assert.Equal("salamander", settings["obfs"]!["type"]!.GetValue<string>());
-        Assert.Equal("obfspw", settings["obfs"]!["password"]!.GetValue<string>());
+        Assert.Null(settings["auth"]);
+        Assert.Null(settings["obfs"]);
         Assert.Null(settings["tls"]);
         Assert.Null(settings["servers"]);
 
@@ -251,6 +250,11 @@ public class XrayConfigBuilderTests
         Assert.Equal("tls", stream["security"]!.GetValue<string>());
         Assert.Equal("example.com", stream["tlsSettings"]!["serverName"]!.GetValue<string>());
         Assert.Null(stream["tlsSettings"]!["insecure"]);
+        Assert.Equal("authpass", stream["hysteriaSettings"]!["auth"]!.GetValue<string>());
+        Assert.Equal(2, stream["hysteriaSettings"]!["version"]!.GetValue<int>());
+        var mask = stream["finalmask"]!["udp"]![0]!;
+        Assert.Equal("salamander", mask["type"]!.GetValue<string>());
+        Assert.Equal("obfspw", mask["settings"]!["password"]!.GetValue<string>());
     }
 
     [Fact]
@@ -267,11 +271,15 @@ public class XrayConfigBuilderTests
         // Act.
         var config = XrayConfigBuilder.Build(node, Array.Empty<ProcessRule>(), LocalPort, ProxyMode.Global);
 
-        // Assert: settings carries only the server identity; no auth/obfs keys.
-        var settings = config["outbounds"]![0]!["settings"]!;
+        // Assert: settings carries only the server identity; no auth/obfs keys;
+        // the transport still declares version 2 so the engine can load it.
+        var outbound = config["outbounds"]![0]!;
+        var settings = outbound["settings"]!;
         Assert.Null(settings["auth"]);
         Assert.Null(settings["obfs"]);
         Assert.Equal(2, settings["version"]!.GetValue<int>());
+        Assert.Null(outbound["streamSettings"]!["hysteriaSettings"]!["auth"]);
+        Assert.Null(outbound["streamSettings"]!["finalmask"]);
     }
 
     [Fact]
@@ -439,5 +447,59 @@ public class XrayConfigBuilderTests
         var expectedCatchAll = mode is ProxyMode.DirectOnly or ProxyMode.ProcessOnly ? "direct" : "proxy";
         Assert.Equal("tcp,udp", routingRules[^1]!["network"]!.GetValue<string>());
         Assert.Equal(expectedCatchAll, routingRules[^1]!["outboundTag"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("h2")]
+    [InlineData("http")]
+    public void Build_WithRemovedHttpTransport_Throws(string network)
+    {
+        // The bundled engine removed HTTP/H2 transport (migrated to XHTTP):
+        // no config may be generated for it, for vless and vmess alike.
+        var vless = new ProxyNode
+        {
+            Type = "vless",
+            Address = "example.com",
+            Port = 443,
+            ExtraParams = Params(("uuid", Uuid), ("security", "tls"), ("network", network)),
+        };
+        Assert.Throws<ArgumentException>(() =>
+            XrayConfigBuilder.Build(vless, Array.Empty<ProcessRule>(), LocalPort, ProxyMode.Global));
+
+        var vmess = new ProxyNode
+        {
+            Type = "vmess",
+            Address = "example.com",
+            Port = 443,
+            ExtraParams = Params(("uuid", Uuid), ("security", "tls"), ("network", network)),
+        };
+        Assert.Throws<ArgumentException>(() =>
+            XrayConfigBuilder.Build(vmess, Array.Empty<ProcessRule>(), LocalPort, ProxyMode.Global));
+    }
+
+    [Fact]
+    public void Build_WithHttpUpgradeTransport_EmitsHttpUpgradeSettings()
+    {
+        var node = new ProxyNode
+        {
+            Type = "vless",
+            Address = "up.example.com",
+            Port = 443,
+            ExtraParams = Params(
+                ("uuid", Uuid),
+                ("security", "tls"),
+                ("sni", "cdn.example.com"),
+                ("network", "httpupgrade"),
+                ("host", "cdn.example.com"),
+                ("path", "/upgrade")),
+        };
+
+        var config = XrayConfigBuilder.Build(node, Array.Empty<ProcessRule>(), LocalPort, ProxyMode.Global);
+
+        var stream = config["outbounds"]![0]!["streamSettings"]!.AsObject();
+        Assert.Equal("httpupgrade", stream["network"]!.GetValue<string>());
+        var settings = stream["httpupgradeSettings"]!.AsObject();
+        Assert.Equal("cdn.example.com", settings["host"]!.GetValue<string>());
+        Assert.Equal("/upgrade", settings["path"]!.GetValue<string>());
     }
 }

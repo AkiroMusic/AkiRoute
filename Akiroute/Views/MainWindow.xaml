@@ -382,7 +382,7 @@
                             Style="{StaticResource BezelCardStyle}">
                             <controls:TrafficChartControl
                                 x:Name="TrafficChart"
-                                AutomationProperties.Name="Traffic throughput chart"
+                                x:Uid="TrafficChart"
                                 DataPoints="{x:Bind Vm.Status.TrafficSeries, Mode=OneWay}" />
                         </ContentControl>
                     </Grid>
@@ -463,6 +463,7 @@
                                                                      <FontIcon Glyph="&#xE711;" FontSize="14" />
                                                                  </MenuFlyoutItem.Icon>
                                                              </MenuFlyoutItem>
+                                                            <MenuFlyoutItem x:Uid="ProcessCtxFollow" Click="OnProcessActionContextClick" Tag="Follow" />
                                                         </MenuFlyout>
                                                     </controls:ProcessItemControl.ContextFlyout>
                                                 </controls:ProcessItemControl>

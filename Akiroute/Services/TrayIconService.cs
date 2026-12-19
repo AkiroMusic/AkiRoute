@@ -150,8 +150,13 @@ public sealed class TrayIconService : IDisposable
         {
             // WM_QUIT retrieved by GetMessage returns 0 and ends the loop. The
             // hwnd read must be volatile: the tray thread may still be creating
-            // the window (or already tearing it down) when Dispose runs.
-            PostMessageW(Volatile.Read(ref _hwnd), WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            // the window (or already tearing it down) when Dispose runs. A zero
+            // hwnd means the window was never created — skip the post entirely.
+            var hwnd = Volatile.Read(ref _hwnd);
+            if (hwnd != IntPtr.Zero)
+            {
+                PostMessageW(hwnd, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
             thread.Join(2000);
         }
 

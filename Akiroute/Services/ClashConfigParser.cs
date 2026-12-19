@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using Akiroute.Models;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
@@ -30,6 +31,13 @@ public static class ClashConfigParser
     {
         if (string.IsNullOrWhiteSpace(yaml))
         {
+            return [];
+        }
+
+        // Bound the document before the YAML DOM is materialized.
+        if (Encoding.UTF8.GetByteCount(yaml) > NodeLinkParser.MaxImportBytes)
+        {
+            Debug.WriteLine("[ClashConfigParser] Input exceeds the import size budget; returning no nodes.");
             return [];
         }
 

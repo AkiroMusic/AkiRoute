@@ -66,6 +66,7 @@ public class XrayConfigValidationTests
         yield return new object[] { "vless-reality", WithParams(VlessNode(), ("security", "reality"), ("publicKey", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), ("shortId", "ab12"), ("spiderX", "/sp")) };
         yield return new object[] { "vless-ws", WithParams(VlessNode(), ("network", "ws"), ("host", "cdn.example.com"), ("path", "/ws")) };
         yield return new object[] { "vless-grpc", WithParams(VlessNode(), ("network", "grpc"), ("serviceName", "svc")) };
+        yield return new object[] { "vless-httpupgrade", WithParams(VlessNode(), ("network", "httpupgrade"), ("host", "cdn.example.com"), ("path", "/upgrade")) };
         yield return new object[] { "vmess-tls", VmessNode() };
         yield return new object[] { "vmess-clash-tls-bool", WithParams(VmessNode(), ("security", "auto"), ("tls", "true"), ("sni", "example.com"), ("fingerprint", "chrome"), ("alpn", "h2,h3")) };
         yield return new object[] { "vmess-ws", WithParams(VmessNode(), ("network", "ws"), ("host", "cdn.example.com"), ("path", "/ws")) };
@@ -103,6 +104,40 @@ public class XrayConfigValidationTests
         // TUIC has no outbound in the bundled engine; the builder must fail
         // loudly instead of emitting a config the engine cannot load.
         Assert.Throws<ArgumentException>(() => BuildFor(TuicNode()));
+    }
+
+    /// <summary>
+    /// Hand-written HTTP/H2 transport configs (the builder refuses to produce
+    /// them since the import boundary now rejects h2/http nodes). Pinned Xray
+    /// 26.3.27 unconditionally rejects the removed transport — this locks the
+    /// engine contract so an accidental re-introduction fails CI.
+    /// </summary>
+    public static IEnumerable<object[]> RemovedTransportMatrix()
+    {
+        yield return new object[] { "vless-h2", HandWrittenHttpTransport("h2") };
+        yield return new object[] { "vless-http", HandWrittenHttpTransport("http") };
+    }
+
+    [EngineTheory]
+    [MemberData(nameof(RemovedTransportMatrix))]
+    public async Task RemovedHttpTransports_AreRejectedByRealEngine(string label, string configJson)
+    {
+        var engine = ResolvedEngine!;
+        var path = Path.Combine(Path.GetTempPath(), $"akiroute-reject-{label}-{Guid.NewGuid():N}.json");
+        File.WriteAllText(path, configJson);
+        try
+        {
+            var (exitCode, output) = await RunEngineTestAsync(engine!, path);
+            Assert.NotEqual(0, exitCode);
+            Assert.Contains(
+                "migrated to xhttp",
+                output.ToLowerInvariant(),
+                StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -167,6 +202,47 @@ public class XrayConfigValidationTests
         Port = 443,
         ExtraParams = Params(("uuid", Uuid), ("password", "testpass123")),
     };
+
+    /// <summary>
+    /// A minimal vless outbound carrying the removed HTTP transport by hand:
+    /// streamSettings.network = "h2"/"http" with httpSettings. The builder
+    /// refuses to build such nodes, so the engine-negative case assembles the
+    /// document directly.
+    /// </summary>
+    private static string HandWrittenHttpTransport(string network) => new JsonObject
+    {
+        ["log"] = new JsonObject(),
+        ["outbounds"] = new JsonArray
+        {
+            (JsonNode?)new JsonObject
+            {
+                ["tag"] = "proxy",
+                ["protocol"] = "vless",
+                ["settings"] = new JsonObject
+                {
+                    ["vnext"] = new JsonArray
+                    {
+                        (JsonNode?)new JsonObject
+                        {
+                            ["address"] = "203.0.113.10",
+                            ["port"] = JsonValue.Create(443),
+                            ["users"] = new JsonArray
+                            {
+                                (JsonNode?)new JsonObject { ["id"] = Uuid, ["encryption"] = "none" },
+                            },
+                        },
+                    },
+                },
+                ["streamSettings"] = new JsonObject
+                {
+                    ["network"] = network,
+                    ["security"] = "tls",
+                    ["tlsSettings"] = new JsonObject { ["serverName"] = "example.com" },
+                    ["httpSettings"] = new JsonObject { ["path"] = "/h2" },
+                },
+            },
+        },
+    }.ToJsonString();
 
     private static Dictionary<string, JsonNode> Params(params (string Key, string Value)[] pairs)
     {

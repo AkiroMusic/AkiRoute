@@ -32,7 +32,7 @@ public class MainViewModelTests
 
         await vm.ToggleProxyAsync();
 
-        Assert.Equal("No node selected", vm.Status.LastError);
+        Assert.Equal(Akiroute.Helpers.Loc.Get("Status.NoNodeSelected"), vm.Status.LastError);
         Assert.False(vm.Status.IsRunning);
         Assert.False(vm.IsProxyRunning);
     }

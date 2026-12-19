@@ -5,28 +5,56 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      # Pinned to reviewed commit SHAs (v4 tags are mutable).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.0
         with:
-          dotnet-version: 10.0.x
+          global-json-file: global.json
 
-      - name: Test digest verification (Pester)
+      - name: Test digest verification and manifest (Pester 5)
         shell: pwsh
         run: |
-          if (-not (Get-Module -ListAvailable -Name Pester)) { Install-Module Pester -Force -Scope CurrentUser }
-          Invoke-Pester -Path tools/tests -CI
+          if (-not (Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -ge [version]'5.0' -and $_.Version -lt [version]'6.0' })) {
+            Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser -SkipPublisherCheck
+          }
+          Import-Module Pester -MinimumVersion 5.0 -MaximumVersion 5.99.99
+          Invoke-Pester -Path tools/tests -CI -Output Detailed
 
-      - name: Fetch xray engine (pinned, digest-verified)
-        run: powershell -ExecutionPolicy Bypass -File tools/fetch-assets.ps1 -XrayVersion v26.3.27
+      - name: Fetch xray engine (pinned manifest, digest-verified)
+        run: powershell -ExecutionPolicy Bypass -File tools/fetch-assets.ps1
+
+      - name: Restore locked dependencies
+        run: |
+          dotnet restore Akiroute/Akiroute.csproj --locked-mode
+          dotnet restore Akiroute.Tests/Akiroute.Tests.csproj --locked-mode
 
       - name: Build main app
-        run: dotnet build Akiroute/Akiroute.csproj -c Release
+        run: dotnet build Akiroute/Akiroute.csproj -c Release --no-restore
 
       - name: Run tests
-        run: dotnet test Akiroute.Tests/Akiroute.Tests.csproj -c Release --logger "console;verbosity=normal"
+        run: dotnet test Akiroute.Tests/Akiroute.Tests.csproj -c Release --no-restore --results-directory artifacts --logger "trx;LogFileName=test-results.trx" --logger "console;verbosity=normal"
+
+      - name: Enforce real-engine validation ran
+        if: always()
+        shell: pwsh
+        run: ./tools/Test-CiResults.ps1 -TrxPath artifacts/test-results.trx
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-results
+          path: artifacts/**
+          if-no-files-found: warn

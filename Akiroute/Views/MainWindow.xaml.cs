@@ -87,8 +87,18 @@ public sealed partial class MainWindow : Window
         // Footer version tracks the assembly version.
         FooterVersionText.Text = $"v{typeof(MainWindow).Assembly.GetName().Version}";
 
-        // Persist the shared settings whenever process rules or imports change.
-        _vm.Processes.RulesChanged += (_, _) => _vm.SaveSettings();
+        _vm.Status.ConfigurationStateChanged += (_, _) => PushStatus();
+        StatusHeader.ApplyRequested += StatusHeader_ApplyRequested;
+
+        // Persist the shared settings whenever process rules or imports change;
+        // a running engine then shows a pending-apply indicator instead of
+        // pretending the change is live.
+        _vm.Processes.RulesChanged += (_, _) =>
+        {
+            _vm.SaveSettings();
+            _vm.Status.MarkConfigurationChanged();
+        };
+        _vm.Nodes.PresentationChanged += (_, _) => RefreshNodeCards();
         _vm.Nodes.NodesImported += (_, _) =>
         {
             _vm.SaveSettings();
@@ -97,13 +107,18 @@ public sealed partial class MainWindow : Window
             // Subscription updates may rename nodes in place (fingerprint
             // unchanged); force the cards to re-render their identity fields.
             RefreshNodeCards();
+            _vm.Status.MarkConfigurationChanged();
         };
 
         // Auto-persist whenever an editable setting changes; this also keeps
         // the launch-on-startup registry entry and the persisted flag
         // consistent. The Save button remains as the explicit fallback and
         // surfaces SaveError.
-        _vm.Settings.SettingsChanged += (_, _) => _vm.SaveSettings();
+        _vm.Settings.SettingsChanged += (_, _) =>
+        {
+            _vm.SaveSettings();
+            _vm.Status.MarkConfigurationChanged();
+        };
 
         // Empty-state hint must track the LIVE collection (import/delete), not a
         // one-shot load-time evaluation.
@@ -241,7 +256,27 @@ public sealed partial class MainWindow : Window
         StatusHeader.IsBusy = _vm.Status.IsStarting;
         StatusHeader.StatusMessage = _vm.Status.StatusMessage;
         StatusHeader.ErrorMessage = _vm.Status.LastError;
+        StatusHeader.HasPendingChanges = _vm.Status.HasPendingChanges;
         TrafficCard.Visibility = _vm.Status.IsRunning ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void StatusHeader_ApplyRequested(object? sender, EventArgs e)
+    {
+        try
+        {
+            var result = await _vm.Status.ApplyConfigurationAsync();
+            if (!result.Success)
+            {
+                StatusHeader.ErrorMessage = result.Error;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            StatusHeader.ErrorMessage = ex.Message;
+        }
     }
 
     private async void StatusHeader_ToggleRequested(object? sender, EventArgs e)
@@ -619,6 +654,9 @@ public sealed partial class MainWindow : Window
     {
         if (sender is Button { DataContext: SubscriptionEntry entry })
         {
+            // Detach FIRST so the feed's nodes become manual instead of
+            // disappearing when the entry is removed.
+            _vm.Nodes.DetachSubscription(entry.Id);
             _vm.Settings.RemoveSubscriptionCommand.Execute(entry);
             UpdateSubscriptionsEmptyHint();
         }
@@ -667,8 +705,12 @@ public sealed partial class MainWindow : Window
         try
         {
             // Serialize + write off the UI thread; the dialog below marshals
-            // back through the await continuation.
-            await Task.Run(() => ConfigBackupService.ExportToFile(_vm.Settings.Settings, file.Path));
+            // back through the await continuation. The deep copy is taken on
+            // the UI thread via the persistence coordinator's capture boundary
+            // (F01): a worker thread must never serialize the LIVE settings —
+            // it serializes this immutable copy instead.
+            var settings = _vm.Persistence?.CaptureSnapshot() ?? _vm.Settings.Settings;
+            await Task.Run(() => ConfigBackupService.ExportToFile(settings, file.Path));
 
             var dialog = new ContentDialog
             {
@@ -747,36 +789,53 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // Write restored config to the live settings path atomically, off the
-        // UI thread; an I/O failure surfaces as a dialog instead of crashing
-        // this async void handler.
-        try
+        var previousConfiguration = _vm.Status.CaptureSnapshot();
+        var persistence = _vm.Persistence;
+        if (persistence is null)
         {
-            await Task.Run(() => SettingsService.Save(restored));
+            return;
         }
-        catch (Exception ex)
+
+        var coordinator = new SettingsRestoreCoordinator(
+            persistence,
+            AppPaths.ConfigFile,
+            () => _vm.Nodes.Settings,
+            candidate => App.ApplyRestoredSettings(candidate),
+            () => _vm.Status.StopEngineForRestoreAsync(),
+            async ct =>
+            {
+                _vm.Nodes.InvalidateAllSubscriptionUpdates();
+                await _vm.Nodes.DrainSubscriptionUpdatesAsync(ct);
+            },
+            async () => previousConfiguration.Node is not null
+                        && await _vm.Status.StartSnapshotForRestoreAsync(previousConfiguration),
+            () =>
+            {
+                _vm.Settings.RefreshWrappersFromSettings();
+                SyncSettingsControls();
+                _vm.Nodes.ReloadFromSettings();
+                _vm.Processes.ApplyRulesToItems();
+                UpdateSubscriptionsEmptyHint();
+                UpdateNodesEmptyHint();
+                StartupHelper.ReconcileLaunchOnStartup(_vm.Nodes.Settings.LaunchOnStartup);
+            },
+            DispatcherHelper.RunOnUiThread);
+
+        var result = await coordinator.RestoreAsync(restored);
+        if (!result.Success)
         {
             var errorDialog = new ContentDialog
             {
                 Title = Loc.Get("Dialog.RestoreFail"),
-                Content = string.Format(Loc.Get("Dialog.RestoreFailDetail"), ex.Message),
+                Content = result.RecoveryRequired
+                ? string.Format(Loc.Get("Dialog.RestoreFailDetail"), (result.Error ?? "?") + (result.RecoveryPath is null ? "" : $"{Environment.NewLine}{result.RecoveryPath}"))
+                : string.Format(Loc.Get("Dialog.RestoreFailDetail"), result.Error ?? "?"),
                 CloseButtonText = Loc.Get("Dialog.Ok"),
                 XamlRoot = Content.XamlRoot,
             };
             await errorDialog.ShowAsync();
             return;
         }
-
-        // Apply the restored snapshot to the live settings instance (mutated
-        // in place — view models hold references to it), then re-sync every
-        // settings-driven UI surface.
-        App.ApplyRestoredSettings(restored);
-        StartupHelper.ReconcileLaunchOnStartup(restored.LaunchOnStartup);
-        _vm.Settings.RefreshWrappersFromSettings();
-        SyncSettingsControls();
-        _vm.Nodes.ReloadFromSettings();
-        UpdateSubscriptionsEmptyHint();
-        UpdateNodesEmptyHint();
 
         var dialog = new ContentDialog
         {
@@ -882,6 +941,12 @@ public sealed partial class MainWindow : Window
     {
         if (sender is MenuFlyoutItem { DataContext: ProcessInfoItem item, Tag: string tag })
         {
+            if (tag == "Follow")
+            {
+                _vm.Processes.ResetAction(item);
+                return;
+            }
+
             ProcessAction action = tag switch
             {
                 "Direct" => ProcessAction.Direct,
@@ -914,7 +979,7 @@ public sealed partial class MainWindow : Window
         node.ExtraParams = edited.ExtraParams;
 
         _vm.SaveSettings();
-        RefreshNodeCards();
+        _vm.Nodes.NotifyPresentationChanged();
     }
 
     // ---- Helpers ------------------------------------------------------------------

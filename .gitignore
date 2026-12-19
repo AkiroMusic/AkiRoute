@@ -31,3 +31,13 @@ testResults.xml
 # OS
 Thumbs.db
 Desktop.ini
+tools/cache/
+tools/xray-staging-*/
+tools/*.dgst
+TestResults/
+artifacts/
+release/
+.superpowers/
+
+# Local plans/review artifacts (stay local-only; F22)
+docs/superpowers/

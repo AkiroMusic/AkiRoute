@@ -35,6 +35,45 @@ public partial class ProxyStatusViewModel : ObservableObject
     private CancellationTokenSource? _trafficCts;
     private long _lastFileSize = -1;
 
+    private readonly object _configurationGate = new();
+    private RuntimeConfigurationSnapshot? _activeConfiguration;
+    private long _desiredRevision;
+    private bool _hasPendingChanges;
+
+    /// <summary>Raised when pending/active configuration revisions change.</summary>
+    public event EventHandler? ConfigurationStateChanged;
+
+    /// <summary>True when saved settings differ from what the engine is running.</summary>
+    public bool HasPendingChanges
+    {
+        get => _hasPendingChanges;
+        private set => SetProperty(ref _hasPendingChanges, value);
+    }
+
+    /// <summary>Revision of the configuration the engine last started with.</summary>
+    public long? ActiveConfigurationRevision
+    {
+        get
+        {
+            lock (_configurationGate)
+            {
+                return _activeConfiguration?.Revision;
+            }
+        }
+    }
+
+    /// <summary>Name of the node the engine is actually running (null when stopped).</summary>
+    public string? ActiveNodeName
+    {
+        get
+        {
+            lock (_configurationGate)
+            {
+                return _activeConfiguration?.Node?.Name;
+            }
+        }
+    }
+
     /// <summary>Bound by the traffic chart control; holds the last <see cref="TrafficSeriesCapacity"/> samples.</summary>
     public ObservableCollection<double> TrafficSeries { get; } = new();
 
@@ -79,8 +118,8 @@ public partial class ProxyStatusViewModel : ObservableObject
         set => SetProperty(ref _lastError, value);
     }
 
-    /// <summary>Rolling throughput estimate in bytes per second.</summary>
-    public double ThroughputBytesPerSecond
+    /// <summary>Bytes appended to the engine access log during the last sample interval.</summary>
+    public double LogActivityBytesPerSample
     {
         get => _throughputBytesPerSecond;
         set => SetProperty(ref _throughputBytesPerSecond, value);
@@ -193,13 +232,26 @@ public partial class ProxyStatusViewModel : ObservableObject
                 return;
             }
 
+            // Copy the rules list before handing it to the engine: the builder
+            // enumerates it on a worker thread while the UI thread can still
+            // mutate Settings.ProcessRules via SetAction/RemoveRules (F20).
+            var rules = _settings.ProcessRules.ToArray();
+
             var started = await _xray
-                .StartAsync(node, _settings.ProcessRules, _settings.Mode, _settings.Port, cancellationToken)
+                .StartAsync(node, rules, _settings.Mode, _settings.Port, cancellationToken)
                 .ConfigureAwait(true);
 
             if (started)
             {
+                var snapshot = BuildSnapshot();
+                lock (_configurationGate)
+                {
+                    _activeConfiguration = snapshot;
+                    HasPendingChanges = false;
+                }
+
                 StartTrafficLoop();
+                ConfigurationStateChanged?.Invoke(this, EventArgs.Empty);
             }
             else
             {
@@ -224,6 +276,130 @@ public partial class ProxyStatusViewModel : ObservableObject
         StopTrafficLoop();
         var exited = await _xray.StopAsync(cancellationToken).ConfigureAwait(true);
         ApplyState(exited ? XrayServiceState.Stopped : XrayServiceState.Failed);
+    }
+
+    /// <summary>
+    /// Marks the desired configuration as changed. While an engine is running
+    /// this surfaces as <see cref="HasPendingChanges"/>; the engine keeps its
+    /// active snapshot until <see cref="ApplyConfigurationAsync"/>.
+    /// </summary>
+    public void MarkConfigurationChanged()
+    {
+        var pending = false;
+        lock (_configurationGate)
+        {
+            _desiredRevision++;
+            pending = IsRunning;
+        }
+
+        if (pending)
+        {
+            HasPendingChanges = true;
+        }
+
+        _runOnUiThread(() => ConfigurationStateChanged?.Invoke(this, EventArgs.Empty));
+    }
+
+    /// <summary>
+    /// Applies the current saved settings (desired revision): stops the engine,
+    /// starts exactly the desired node/rules/mode/port, and on failure attempts
+    /// to restore the previously active connection. Never silently mutates the
+    /// active snapshot on failure.
+    /// </summary>
+    public async Task<ApplyConfigurationResult> ApplyConfigurationAsync(CancellationToken cancellationToken = default)
+    {
+        var desired = BuildSnapshot();
+        RuntimeConfigurationSnapshot? previous;
+        lock (_configurationGate)
+        {
+            previous = _activeConfiguration;
+        }
+
+        var wasRunning = _xray.IsRunning || IsRunning;
+        if (wasRunning)
+        {
+            StopTrafficLoop();
+            var stopped = await _xray.StopAsync(cancellationToken).ConfigureAwait(true);
+            if (!stopped)
+            {
+                HasPendingChanges = true;
+                ConfigurationStateChanged?.Invoke(this, EventArgs.Empty);
+                return new ApplyConfigurationResult(
+                    false, desired.Revision, previous?.Revision, false, _xray.LastCrashSummary);
+            }
+        }
+
+        if (await StartSnapshotAsync(desired, cancellationToken).ConfigureAwait(true))
+        {
+            lock (_configurationGate)
+            {
+                _activeConfiguration = desired;
+                HasPendingChanges = false;
+            }
+
+            ConfigurationStateChanged?.Invoke(this, EventArgs.Empty);
+            return new ApplyConfigurationResult(true, desired.Revision, desired.Revision, false, null);
+        }
+
+        var error = _xray.LastCrashSummary ?? Loc.Get("Status.StartFailed");
+        var restored = previous is not null
+                       && await StartSnapshotAsync(previous, cancellationToken).ConfigureAwait(true);
+        HasPendingChanges = true;
+        ConfigurationStateChanged?.Invoke(this, EventArgs.Empty);
+        return new ApplyConfigurationResult(false, desired.Revision, previous?.Revision, restored, error);
+    }
+
+    private async Task<bool> StartSnapshotAsync(RuntimeConfigurationSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        if (snapshot.Node is null)
+        {
+            return false;
+        }
+
+        var started = await _xray
+            .StartAsync(snapshot.Node, snapshot.Rules, snapshot.Mode, snapshot.PreferredPort, cancellationToken)
+            .ConfigureAwait(true);
+        if (started)
+        {
+            StartTrafficLoop();
+        }
+
+        return started;
+    }
+
+    /// <summary>Stops the engine for a restore transaction; returns the confirmed result.</summary>
+    public async Task<bool> StopEngineForRestoreAsync()
+    {
+        StopTrafficLoop();
+        return await _xray.StopAsync(CancellationToken.None).ConfigureAwait(true);
+    }
+
+    /// <summary>Captures the current desired configuration without changing pending state.</summary>
+    public RuntimeConfigurationSnapshot CaptureSnapshot() => BuildSnapshot();
+
+    /// <summary>Restarts the engine with a captured snapshot (restore rollback).</summary>
+    public Task<bool> StartSnapshotForRestoreAsync(RuntimeConfigurationSnapshot snapshot) =>
+        StartSnapshotAsync(snapshot, CancellationToken.None);
+
+    /// <summary>Deep, immutable capture of the current desired settings.</summary>
+    private RuntimeConfigurationSnapshot BuildSnapshot()
+    {
+        var selected = ResolveSelectedNode();
+        var node = selected is null ? null : ProxyNodeNormalizer.Normalize(selected);
+        var rules = _settings.ProcessRules
+            .Select(rule => new ProcessRule { ProcessName = rule.ProcessName, Action = rule.Action })
+            .ToList();
+
+        lock (_configurationGate)
+        {
+            return new RuntimeConfigurationSnapshot(
+                ++_desiredRevision,
+                _settings.SelectedNodeId,
+                node,
+                rules,
+                _settings.Mode,
+                _settings.Port);
+        }
     }
 
     /// <summary>Marshals an xray lifecycle transition onto the UI thread.</summary>
@@ -253,6 +429,7 @@ public partial class ProxyStatusViewModel : ObservableObject
             case XrayServiceState.Failed:
                 IsStarting = false;
                 IsRunning = false;
+                StopTrafficLoop();
                 StatusMessage = Loc.Get("Status.ConnectFailed");
                 LastError = _xray.LastCrashSummary ?? Loc.Get("Status.StartFailed");
                 break;
@@ -260,6 +437,7 @@ public partial class ProxyStatusViewModel : ObservableObject
             default:
                 IsStarting = false;
                 IsRunning = false;
+                StopTrafficLoop();
                 StatusMessage = Loc.Get("Status.Disconnected");
                 break;
         }
@@ -324,7 +502,7 @@ public partial class ProxyStatusViewModel : ObservableObject
             while (!cancellationToken.IsCancellationRequested)
             {
                 await Task.Delay(SampleIntervalMs, cancellationToken).ConfigureAwait(false);
-                SampleTrafficOnce();
+                SampleActivityOnce();
             }
         }
         catch (OperationCanceledException)
@@ -334,12 +512,12 @@ public partial class ProxyStatusViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Computes a single throughput sample from <see cref="_fileSizeProvider"/> and
-    /// pushes it onto <see cref="TrafficSeries"/>. The delta between consecutive
-    /// samples approximates bytes per second (the loop samples once per second).
-    /// Negative deltas (log rotation) clamp to zero.
+    /// Computes one CONNECTION-LOG ACTIVITY sample (bytes appended to the xray
+    /// access log since the previous sample) and pushes it onto
+    /// <see cref="TrafficSeries"/>. This is not network throughput: the log has
+    /// no byte counts. Negative deltas (rotation) clamp to zero.
     /// </summary>
-    internal void SampleTrafficOnce()
+    internal void SampleActivityOnce()
     {
         var current = _fileSizeProvider();
         long delta = _lastFileSize < 0 ? 0 : current - _lastFileSize;
@@ -357,7 +535,7 @@ public partial class ProxyStatusViewModel : ObservableObject
                 }
             }
 
-            ThroughputBytesPerSecond = bytesPerSecond;
+            LogActivityBytesPerSample = bytesPerSecond;
         });
     }
 

@@ -22,17 +22,46 @@ public static partial class NodeLinkParser
     /// or unsupported links are skipped silently; an empty result never throws.
     /// </summary>
     /// <returns>Valid nodes in order of appearance.</returns>
-    public static List<ProxyNode> Parse(string rawText)
+    public static List<ProxyNode> Parse(string rawText) => ParseDetailed(rawText).Nodes;
+
+    /// <summary>Maximum accepted import text size (UTF-8 bytes).</summary>
+    internal const int MaxImportBytes = 8 * 1024 * 1024;
+
+    /// <summary>Maximum accepted nodes per import/feed.</summary>
+    internal const int MaxNodesPerImport = 10_000;
+
+    /// <summary>Maximum recorded warnings per import.</summary>
+    internal const int MaxWarnings = 100;
+
+    /// <summary>
+    /// Parses import text with bounded resources and structured diagnostics.
+    /// Oversized input / excess nodes are rejected or truncated before any state
+    /// is committed; unsupported schemes (e.g. tuic) and malformed links are
+    /// reported instead of disappearing silently.
+    /// </summary>
+    public static NodeImportResult ParseDetailed(string rawText)
     {
+        var result = new NodeImportResult();
         if (string.IsNullOrWhiteSpace(rawText))
         {
-            return [];
+            return result;
         }
 
-        var result = ParseTokens(rawText);
-        if (result.Count == 0)
+        if (Encoding.UTF8.GetByteCount(rawText) > MaxImportBytes)
         {
-            result = ParseSubscriptionBody(rawText);
+            result.Warnings.Add(new NodeImportWarning(
+                "Import.TooLarge", $"Import text exceeds {MaxImportBytes / (1024 * 1024)} MiB."));
+            return result;
+        }
+
+        ParseTokens(rawText, result);
+        if (result.Nodes.Count == 0)
+        {
+            var decoded = TryDecodeSubscriptionBody(rawText);
+            if (decoded is not null)
+            {
+                ParseTokens(decoded, result);
+            }
         }
 
         return result;
@@ -104,11 +133,9 @@ public static partial class NodeLinkParser
     /// <summary>
     /// Interprets the whole input as a Base64 subscription body: whitespace is
     /// stripped, and the compact string (only base64 alphabet, 16+ chars) is
-    /// decoded and its links parsed. Decoded text is parsed once — never
-    /// re-decoded — so a base64-looking body that yields no links returns empty
-    /// instead of looping.
+    /// decoded once. Returns null when the input is not a base64 body.
     /// </summary>
-    private static List<ProxyNode> ParseSubscriptionBody(string rawText)
+    private static string? TryDecodeSubscriptionBody(string rawText)
     {
         var compact = new StringBuilder(rawText.Length);
         foreach (var ch in rawText)
@@ -121,11 +148,10 @@ public static partial class NodeLinkParser
 
         if (compact.Length < 16 || !IsBase64Alphabet(compact.ToString()))
         {
-            return [];
+            return null;
         }
 
-        var decoded = TryDecodeBase64(compact.ToString());
-        return decoded is null ? [] : ParseTokens(decoded);
+        return TryDecodeBase64(compact.ToString());
     }
 
     /// <summary>True when every character is from the base64 alphabet (A-Za-z0-9+/=_-).</summary>
@@ -146,18 +172,74 @@ public static partial class NodeLinkParser
     }
 
     /// <summary>Splits raw text into whitespace-separated tokens, keeping only plausible links.</summary>
-    private static List<ProxyNode> ParseTokens(string rawText)
+    private static void ParseTokens(string rawText, NodeImportResult result)
     {
-        var result = new List<ProxyNode>();
         foreach (var token in rawText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         {
-            if (IsPlausibleLink(token) && TryParseLink(token) is { } node)
+            if (result.Nodes.Count >= MaxNodesPerImport)
             {
-                result.Add(node);
+                AddWarning(result, "Import.TooManyNodes",
+                    $"Import exceeds the {MaxNodesPerImport} node limit; remaining links were skipped.");
+                break;
+            }
+
+            var schemeEnd = token.IndexOf("://", StringComparison.Ordinal);
+            var scheme = schemeEnd > 0 ? token[..schemeEnd].ToLowerInvariant() : null;
+            var knownScheme = scheme is "ss" or "vmess" or "vless" or "trojan" or "hysteria2" or "hy2";
+
+            if (!IsPlausibleLink(token))
+            {
+                if (scheme is not null && !knownScheme)
+                {
+                    AddWarning(result, "Import.UnsupportedScheme",
+                        $"Unsupported link scheme \"{scheme}\" was skipped.");
+                }
+                else if (knownScheme)
+                {
+                    AddWarning(result, "Import.InvalidLink", "A malformed link was skipped.");
+                }
+
+                continue;
+            }
+
+            if (TryParseLink(token) is { } node)
+            {
+                if (IsRemovedTransportNode(node))
+                {
+                    AddWarning(result, "Import.UnsupportedTransport",
+                        "HTTP/H2 transport was removed from the bundled Xray engine " +
+                        "(migrated to XHTTP); the link was skipped.");
+                    continue;
+                }
+
+                result.Nodes.Add(node);
+            }
+            else
+            {
+                AddWarning(result, "Import.InvalidLink", "A malformed link was skipped.");
             }
         }
+    }
 
-        return result;
+    /// <summary>
+    /// True when a parsed node carries a transport the bundled engine removed
+    /// (HTTP/H2 — migrated to XHTTP); such links must be skipped at import
+    /// instead of creating a node that can never start.
+    /// </summary>
+    private static bool IsRemovedTransportNode(ProxyNode node) =>
+        node.ExtraParams?.TryGetValue("network", out var network) == true
+        && network is System.Text.Json.Nodes.JsonValue value
+        && value.TryGetValue<string>(out var text)
+        && ProxyCapabilities.IsRemovedTransport(text);
+
+    private static void AddWarning(NodeImportResult result, string code, string message)
+    {
+        if (result.Warnings.Count >= MaxWarnings)
+        {
+            return;
+        }
+
+        result.Warnings.Add(new NodeImportWarning(code, message));
     }
 
     /// <summary>Builds a node from a single link token; null when unsupported or malformed.</summary>
@@ -239,6 +321,9 @@ public static partial class NodeLinkParser
 
     /// <summary>
     /// Parses a "host:port" pair, honoring bracketed IPv6 hosts like "[::1]:443".
+    /// A URI path suffix ("host:port/?plugin=…", the form used by the official
+    /// hysteria2 URI scheme) is stripped before parsing; a bare "/" cannot occur
+    /// in a valid host or port, and base64 payloads are decoded before this runs.
     /// Returns false when the host is empty or the port is not a valid 1-65535 value.
     /// </summary>
     private static bool TryParseHostPort(string hostPort, out string address, out int port)
@@ -249,6 +334,12 @@ public static partial class NodeLinkParser
         if (string.IsNullOrEmpty(hostPort))
         {
             return false;
+        }
+
+        var slash = hostPort.IndexOf('/');
+        if (slash >= 0)
+        {
+            hostPort = hostPort[..slash];
         }
 
         string host;

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Akiroute.Helpers;
 using Akiroute.Models;
+using Akiroute.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -18,8 +19,7 @@ namespace Akiroute.Views.Dialogs;
 /// </summary>
 public sealed partial class EditNodeDialog : ContentDialog
 {
-    /// <summary>The six protocols supported by the Xray config builder.</summary>
-    private static readonly string[] KnownTypes = ["vless", "vmess", "ss", "trojan", "hysteria2", "tuic"];
+
 
     /// <summary>The node being edited; mutated only when validation passes.</summary>
     private readonly ProxyNode _editing;
@@ -54,9 +54,9 @@ public sealed partial class EditNodeDialog : ContentDialog
         AddressBox.Text = _editing.Address ?? string.Empty;
         PortBox.Text = _editing.Port > 0 ? _editing.Port.ToString() : string.Empty;
 
-        // Keep any protocol the node already carries even if it is not one of the
-        // six known types, so closing without changing the type never loses it.
-        var types = new List<string>(KnownTypes);
+        // Keep any protocol the node already carries even if it is no longer
+        // supported, so closing without changing the type never loses it.
+        var types = new List<string>(ProxyCapabilities.SupportedTypeList);
         if (!string.IsNullOrEmpty(_editing.Type) && !types.Contains(_editing.Type))
         {
             types.Add(_editing.Type);
@@ -109,13 +109,34 @@ public sealed partial class EditNodeDialog : ContentDialog
 
         _validatedPort = port;
 
-        if (!TryParseExtraParams(ExtraParamsBox.Text, out _))
+        if (!TryParseExtraParams(ExtraParamsBox.Text, out var extraParams))
         {
             return Loc.Get("EditNodeValidation.ExtraInvalid");
         }
 
+        if (IsRemovedTransport(extraParams))
+        {
+            return Loc.Get("EditNodeValidation.TransportUnsupported");
+        }
+
+        if (TypeBox.SelectedItem is not string type || !ProxyCapabilities.IsSupported(type))
+        {
+            return Loc.Get("EditNodeValidation.TypeUnsupported");
+        }
+
         return null;
     }
+
+    /// <summary>
+    /// True when the edited parameters carry a transport the bundled engine
+    /// removed (HTTP/H2 — migrated to XHTTP). Such a node can never start, so
+    /// the edit is rejected here instead of failing at engine start.
+    /// </summary>
+    private static bool IsRemovedTransport(Dictionary<string, JsonNode>? extraParams) =>
+        extraParams?.TryGetValue("network", out var network) == true
+        && network is JsonValue value
+        && value.TryGetValue<string>(out var text)
+        && ProxyCapabilities.IsRemovedTransport(text);
 
     /// <summary>
     /// Serializes the ExtraParams dictionary to indented JSON (empty when there are

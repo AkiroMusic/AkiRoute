@@ -58,6 +58,11 @@ public partial class MainViewModel : ObservableObject
     {
     }
 
+    private readonly SettingsPersistenceCoordinator? _persistence;
+
+    /// <summary>Shared persistence queue (restore transactions pause it).</summary>
+    internal SettingsPersistenceCoordinator? Persistence => _persistence;
+
     /// <summary>
     /// Creates the coordinator with an explicit thread marshaler passed to every
     /// child view model. Test seam: unit tests pass an inline action because the
@@ -68,18 +73,27 @@ public partial class MainViewModel : ObservableObject
     /// <param name="ping">The latency probe service.</param>
     /// <param name="monitor">The process monitor backing the process list.</param>
     /// <param name="runOnUiThread">Executes an action on the UI thread.</param>
+    /// <param name="persistence">Shared persistence queue (restore transactions pause it).</param>
+    /// <param name="uiState">
+    /// State (UI) thread dispatcher — the F01 shared boundary: subscription
+    /// commits and settings-snapshot captures both serialize on it. Null keeps
+    /// the historical inline behavior (test host).
+    /// </param>
     public MainViewModel(
         AppSettings settings,
         XrayService xray,
         PingService ping,
         ProcessMonitorService monitor,
-        Action<Action> runOnUiThread)
+        Action<Action> runOnUiThread,
+        SettingsPersistenceCoordinator? persistence = null,
+        IStateDispatcher? uiState = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _runOnUiThread = runOnUiThread ?? throw new ArgumentNullException(nameof(runOnUiThread));
+        _persistence = persistence;
 
-        Nodes = new NodeListViewModel(settings, ping, _runOnUiThread);
-        Settings = new SettingsViewModel(settings, _runOnUiThread);
+        Nodes = new NodeListViewModel(settings, ping, _runOnUiThread, uiState);
+        Settings = new SettingsViewModel(settings, _runOnUiThread, persistence);
         Status = new ProxyStatusViewModel(xray, settings, _runOnUiThread);
         Processes = new ProcessListViewModel(monitor, settings, _runOnUiThread);
         Logs = new LogsViewModel(n => AppLogger.ReadTail(n), () => xray.RecentLogs);
@@ -119,9 +133,21 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     public void SaveSettings()
     {
+        if (_settings.AutoSaveBlocked)
+        {
+            Settings.SaveError = Loc.Get("Error.SettingsReadOnly");
+            return;
+        }
+
         try
         {
-            if (string.IsNullOrEmpty(ConfigFilePath))
+            if (_persistence is not null && string.IsNullOrEmpty(ConfigFilePath))
+            {
+                // Deep snapshot + serialized write: a concurrent node mutation
+                // can never make the serializer enumerate a changing list.
+                _persistence.SaveNow();
+            }
+            else if (string.IsNullOrEmpty(ConfigFilePath))
             {
                 SettingsService.Save(_settings);
             }

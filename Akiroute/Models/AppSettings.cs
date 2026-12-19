@@ -104,6 +104,13 @@ public class AppSettings
     public int? WindowHeight { get; set; }
 
     /// <summary>
+    /// Runtime-only guard: true when the settings file could not be read or
+    /// validated, so autosave must not overwrite the original. Never serialized.
+    /// </summary>
+    [JsonIgnore]
+    public bool AutoSaveBlocked { get; set; }
+
+    /// <summary>
     /// Copies every persisted value from <paramref name="other"/> into this
     /// instance. Collection-valued properties are mutated in place (clear +
     /// refill) so view models and services holding references to THIS instance
@@ -141,6 +148,7 @@ public class AppSettings
         WindowY = other.WindowY;
         WindowWidth = other.WindowWidth;
         WindowHeight = other.WindowHeight;
+        AutoSaveBlocked = other.AutoSaveBlocked;
     }
 
     /// <summary>

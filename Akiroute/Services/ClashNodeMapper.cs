@@ -50,6 +50,17 @@ internal static class ClashNodeMapper
         var extra = new Dictionary<string, JsonNode>();
         PopulateExtraParams(map, type, extra);
 
+        // HTTP/H2 transport was removed from the bundled Xray engine (migrated
+        // to XHTTP); such Clash proxies are skipped at import instead of
+        // creating nodes that can never start.
+        if (extra.TryGetValue("network", out var network)
+            && network is JsonValue netValue
+            && netValue.TryGetValue<string>(out var netText)
+            && ProxyCapabilities.IsRemovedTransport(netText))
+        {
+            return null;
+        }
+
         return new ProxyNode
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -136,8 +147,10 @@ internal static class ClashNodeMapper
             extra["alterId"] = JsonValue.Create(YamlMapReader.GetInt(map, "alterId"));
         }
 
-        // Clash "cipher" is the vmess encryption/security method (e.g. "auto").
-        SetString(extra, "security", YamlMapReader.GetString(map, "cipher"));
+        // Clash "cipher" is the VMess encryption method (e.g. "auto"); TLS is
+        // the separate "tls" boolean. Keep them separate so neither overwrites
+        // the other (the normalizer unifies them for the builder).
+        SetString(extra, "cipher", YamlMapReader.GetString(map, "cipher"));
         ApplyTransport(map, extra);
     }
 
@@ -226,8 +239,12 @@ internal static class ClashNodeMapper
     /// <see cref="JsonObject"/>/<see cref="JsonValue"/> (no reflection). Scalars
     /// are typed best-effort (bool/long/double), everything else stays a string.
     /// </summary>
+    /// <summary>Maximum nesting copied into <see cref="ProxyNode.RawConfig"/>.</summary>
+    private const int MaxRawConfigDepth = 32;
+
     private static string BuildRawConfig(YamlMappingNode map)
     {
+        var ancestors = new HashSet<YamlNode>();
         var root = new JsonObject();
         foreach (var pair in map.Children)
         {
@@ -236,7 +253,7 @@ internal static class ClashNodeMapper
                 continue;
             }
 
-            var value = NodeToJsonNode(pair.Value);
+            var value = NodeToJsonNode(pair.Value, 0, ancestors);
             if (value is not null)
             {
                 root[key.Value] = value;
@@ -246,44 +263,58 @@ internal static class ClashNodeMapper
         return root.ToJsonString();
     }
 
-    private static JsonNode? NodeToJsonNode(YamlNode node)
+    private static JsonNode? NodeToJsonNode(YamlNode node, int depth, HashSet<YamlNode> ancestors)
     {
-        switch (node)
+        // Bounded depth and reference-cycle guard: hostile YAML must not be
+        // able to exhaust the stack while the raw snapshot is built.
+        if (depth > MaxRawConfigDepth || !ancestors.Add(node))
         {
-            case YamlScalarNode scalar:
-                return ScalarToJsonNode(scalar.Value);
-            case YamlMappingNode mapping:
-                var obj = new JsonObject();
-                foreach (var pair in mapping.Children)
-                {
-                    if (pair.Key is not YamlScalarNode key || key.Value is null)
+            return null;
+        }
+
+        try
+        {
+            switch (node)
+            {
+                case YamlScalarNode scalar:
+                    return ScalarToJsonNode(scalar.Value);
+                case YamlMappingNode mapping:
+                    var obj = new JsonObject();
+                    foreach (var pair in mapping.Children)
                     {
-                        continue;
+                        if (pair.Key is not YamlScalarNode key || key.Value is null)
+                        {
+                            continue;
+                        }
+
+                        var value = NodeToJsonNode(pair.Value, depth + 1, ancestors);
+                        if (value is not null)
+                        {
+                            obj[key.Value] = value;
+                        }
                     }
 
-                    var value = NodeToJsonNode(pair.Value);
-                    if (value is not null)
+                    return obj;
+                case YamlSequenceNode sequence:
+                    var array = new JsonArray();
+                    foreach (var item in sequence.Children)
                     {
-                        obj[key.Value] = value;
+                        var value = NodeToJsonNode(item, depth + 1, ancestors);
+                        if (value is not null)
+                        {
+                            array.Add(value);
+                        }
                     }
-                }
 
-                return obj;
-            case YamlSequenceNode sequence:
-                var array = new JsonArray();
-                foreach (var item in sequence.Children)
-                {
-                    var value = NodeToJsonNode(item);
-                    if (value is not null)
-                    {
-                        array.Add(value);
-                    }
-                }
-
-                return array;
-            default:
-                // Aliases and other node kinds have no JSON equivalent here.
-                return null;
+                    return array;
+                default:
+                    // Aliases and other node kinds have no JSON equivalent here.
+                    return null;
+            }
+        }
+        finally
+        {
+            ancestors.Remove(node);
         }
     }
 

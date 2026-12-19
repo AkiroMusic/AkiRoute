@@ -1,5 +1,6 @@
 using System;
 using Akiroute.Helpers;
+using Akiroute.Services;
 using Akiroute.Models;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -84,7 +85,12 @@ public sealed partial class NodeCardControl : UserControl
     private void UpdateBadge(int pingMs)
     {
         string state;
-        if (pingMs < 0)
+        if (pingMs == PingService.PingUnsupported)
+        {
+            LatencyText.Text = Loc.Get("NodeCardLatencyUnsupported");
+            state = "LatencyUntested";
+        }
+        else if (pingMs < 0)
         {
             LatencyText.Text = Loc.Get("NodeCardLatencyUntested");
             state = "LatencyUntested";

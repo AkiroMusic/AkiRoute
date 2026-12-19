@@ -28,7 +28,7 @@ public static class AppPaths
     public static string XrayConfigTemp { get; } = Path.Combine(
         Path.GetTempPath(), "akiroute-xray-config.json");
 
-    /// <summary>Directory of the xray engine assets (xray.exe, wintun.dll).</summary>
+    /// <summary>Directory of the xray engine assets (xray.exe).</summary>
     public static string EngineDir { get; } = Path.Combine(AppContext.BaseDirectory, "Assets", "engine");
 
     /// <summary>Full path to the xray executable.</summary>

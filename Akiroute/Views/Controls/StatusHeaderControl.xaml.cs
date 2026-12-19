@@ -48,8 +48,18 @@ public sealed partial class StatusHeaderControl : UserControl
         typeof(StatusHeaderControl),
         new PropertyMetadata("Akiroute", OnStateChanged));
 
+    /// <summary>Backing store for <see cref="HasPendingChanges"/>.</summary>
+    public static readonly DependencyProperty HasPendingChangesProperty = DependencyProperty.Register(
+        nameof(HasPendingChanges),
+        typeof(bool),
+        typeof(StatusHeaderControl),
+        new PropertyMetadata(false, OnStateChanged));
+
     /// <summary>Raised when the user clicks the start/stop toggle button.</summary>
     public event EventHandler? ToggleRequested;
+
+    /// <summary>Raised when the user asks to apply pending configuration changes.</summary>
+    public event EventHandler? ApplyRequested;
 
     /// <summary>Initializes a new instance of the <see cref="StatusHeaderControl"/> class.</summary>
     public StatusHeaderControl()
@@ -62,6 +72,13 @@ public sealed partial class StatusHeaderControl : UserControl
     {
         get => (bool)GetValue(IsRunningProperty);
         set => SetValue(IsRunningProperty, value);
+    }
+
+    /// <summary>True when saved settings differ from the running configuration.</summary>
+    public bool HasPendingChanges
+    {
+        get => (bool)GetValue(HasPendingChangesProperty);
+        set => SetValue(HasPendingChangesProperty, value);
     }
 
     /// <summary>True while a start/stop transition is in flight; disables the toggle button.</summary>
@@ -117,6 +134,8 @@ public sealed partial class StatusHeaderControl : UserControl
         ToggleGlyph.Glyph = IsRunning ? "\uE71A" : "\uE768";
         ToggleText.Text = IsRunning ? Loc.Get("Status.ToggleStop") : Loc.Get("Status.ToggleStart");
         DotIndicator.Visibility = IsRunning ? Visibility.Visible : Visibility.Collapsed;
+        ApplyConfigButton.Content = Loc.Get("Status.ApplyChanges");
+        ApplyConfigButton.Visibility = HasPendingChanges ? Visibility.Visible : Visibility.Collapsed;
 
         _ = VisualStateManager.GoToState(this, IsRunning ? "Running" : "Stopped", true);
         _ = VisualStateManager.GoToState(this, IsBusy ? "Busy" : "Idle", true);
@@ -132,4 +151,7 @@ public sealed partial class StatusHeaderControl : UserControl
 
         ToggleRequested?.Invoke(this, EventArgs.Empty);
     }
+
+    private void ApplyConfigButton_Click(object sender, RoutedEventArgs e)
+        => ApplyRequested?.Invoke(this, EventArgs.Empty);
 }

@@ -25,6 +25,10 @@ public partial class App : Application
     public static Window? MainWindow { get; private set; }
 
     private TrayIconService? _tray;
+    private SettingsPersistenceCoordinator? _persistence;
+    private MainViewModel? _mainViewModel;
+    private CancellationTokenSource _lifetimeCts = new();
+    private int _shuttingDown;
     private XrayService? _xray;
     private System.Threading.Mutex? _singleInstanceMutex;
 
@@ -72,13 +76,33 @@ public partial class App : Application
         XrayService.RotateEngineLogs();
 
         // --- Compose the service graph and the main view model. ---
-        var settings = SettingsService.Load();
+        // A document that cannot be read, validated or preserved must never be
+        // silently overwritten by autosave; the guard survives until an explicit
+        // restore applies a valid candidate.
+        var load = SettingsService.LoadWithStatus(Helpers.AppPaths.ConfigFile);
+        var settings = load.Settings;
+        settings.AutoSaveBlocked = !load.CanAutoSave;
+        if (!load.CanAutoSave)
+        {
+            AppLogger.Warn($"[App] Settings loaded read-only ({load.Status}); autosave blocked. recovery={load.RecoveryPath ?? "none"} error={load.Error}");
+        }
+
         _xray = new XrayService();
         var ping = new PingService(new TcpProxyTester());
         var monitor = new ProcessMonitorService();
 
         _settings = settings;
-        var vm = new MainViewModel(settings, _xray, ping, monitor);
+        // F01 shared state boundary: subscription model commits AND settings
+        // snapshot captures both serialize on this (UI) thread dispatcher, so a
+        // save can never enumerate Settings.Nodes mid-mutation.
+        var uiState = new UiStateDispatcher(DispatcherQueue.GetForCurrentThread());
+        _persistence = new SettingsPersistenceCoordinator(
+            Helpers.AppPaths.ConfigFile,
+            () => _settings,
+            ex => AppLogger.Error($"[App] Settings autosave failed: {ex.Message}"),
+            uiState);
+        var vm = new MainViewModel(settings, _xray, ping, monitor, DispatcherHelper.RunOnUiThread, _persistence, uiState);
+        _mainViewModel = vm;
 
         // Align the auto-start registry entry with the persisted setting
         // (re-register after an exe move, or clean up a stale entry).
@@ -261,7 +285,7 @@ public partial class App : Application
 
                 try
                 {
-                    await vm.Nodes.UpdateSubscriptionAsync(entry).ConfigureAwait(true);
+                    await vm.Nodes.UpdateSubscriptionAsync(entry, _lifetimeCts.Token).ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
@@ -314,40 +338,100 @@ public partial class App : Application
     /// xray (kills the engine tree). Every step is exception-guarded so a failure
     /// in one can never skip window close / process exit and leave a zombie.
     /// </summary>
-    private void ExitApp()
+    private async void ExitApp()
     {
+        if (Interlocked.Exchange(ref _shuttingDown, 1) == 1)
+        {
+            return;
+        }
+
+        _allowExit = true;
+
+        var coordinator = new AppLifetimeCoordinator(new Func<CancellationToken, Task<ShutdownStepResult>>[]
+        {
+            _ =>
+            {
+                _subscriptionTimer?.Stop();
+                _subscriptionTimer = null;
+                return Task.FromResult(new ShutdownStepResult());
+            },
+            async ct =>
+            {
+                _lifetimeCts.Cancel();
+                if (_mainViewModel is not null)
+                {
+                    try
+                    {
+                        await _mainViewModel.Nodes.DrainSubscriptionUpdatesAsync(ct).ConfigureAwait(true);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+                return new ShutdownStepResult();
+            },
+            async ct =>
+            {
+                if (_persistence is not null)
+                {
+                    await _persistence.FlushAsync(ct).ConfigureAwait(true);
+                }
+                return new ShutdownStepResult(PersistenceFlushed: true);
+            },
+            async _ =>
+            {
+                if (_xray is null)
+                {
+                    return new ShutdownStepResult(EngineExitConfirmed: true);
+                }
+
+                var confirmed = await _xray.StopAsync(CancellationToken.None).ConfigureAwait(true);
+                return confirmed
+                    ? new ShutdownStepResult(EngineExitConfirmed: true)
+                    : new ShutdownStepResult(RetainedProcessId: _xray.OwnedProcessId, Error: "engine exit unconfirmed");
+            },
+            _ =>
+            {
+                try
+                {
+                    _tray?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn($"[App] Tray dispose failed: {ex.Message}");
+                }
+                _tray = null;
+
+                try
+                {
+                    _xray?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn($"[App] Xray dispose failed: {ex.Message}");
+                }
+                _xray = null;
+                return Task.FromResult(new ShutdownStepResult());
+            },
+        });
+
         try
         {
-            _allowExit = true;
-            _subscriptionTimer?.Stop();
-            _subscriptionTimer = null;
-            _tray?.Dispose();
+            var result = await coordinator.ShutdownAsync(CancellationToken.None).ConfigureAwait(true);
+            if (!result.Completed)
+            {
+                AppLogger.Warn($"[App] Shutdown incomplete: {string.Join("; ", result.Errors)}");
+            }
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"[App] Tray dispose failed: {ex.Message}");
-            AppLogger.Warn($"[App] Tray dispose failed: {ex.Message}");
+            AppLogger.Warn($"[App] Shutdown failed: {ex.Message}");
         }
         finally
         {
-            _tray = null;
-
-            try
-            {
-                _xray?.Dispose();
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[App] Xray dispose failed: {ex.Message}");
-                AppLogger.Warn($"[App] Xray dispose failed: {ex.Message}");
-            }
-            finally
-            {
-                _xray = null;
-                _singleInstanceMutex?.Dispose();
-                _singleInstanceMutex = null;
-                MainWindow?.Close();
-            }
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+            MainWindow?.Close();
         }
     }
 
@@ -373,6 +457,18 @@ public partial class App : Application
     /// <summary>Persists the current window position and size to AppSettings.</summary>
     private void SaveWindowBounds()
     {
+        if (_settings?.AutoSaveBlocked == true)
+        {
+            // The on-disk document is an unreadable/unsupported original that
+            // must survive byte-for-byte; bounds persist after recovery.
+            return;
+        }
+
+        SaveWindowBoundsCore();
+    }
+
+    private void SaveWindowBoundsCore()
+    {
         if (_settings is null || MainWindow is null)
         {
             return;
@@ -384,7 +480,17 @@ public partial class App : Application
         _settings.WindowY = pos.Y;
         _settings.WindowWidth = size.Width;
         _settings.WindowHeight = size.Height;
-        SettingsService.Save(_settings);
+        if (_persistence is not null)
+        {
+            // Deep snapshot + serialized write on the shared capture boundary
+            // (F01); a queued restore transaction discards the save instead of
+            // writing over the restored document.
+            _persistence.SaveNow();
+        }
+        else
+        {
+            SettingsService.Save(_settings);
+        }
     }
 
     /// <summary>Cycles the selected node forward through the visible node list.</summary>

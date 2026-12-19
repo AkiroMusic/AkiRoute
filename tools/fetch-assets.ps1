@@ -1,20 +1,11 @@
-# Downloads the xray-core engine assets into Akiroute/Assets (engine + rules).
-# Source: official XTLS/Xray-core GitHub releases (Xray-windows-64.zip).
-#
-# Integrity: the release's published digest file (Xray-windows-64.zip.dgst) is
-# downloaded alongside the zip and the computed SHA256 must match one of its
-# entries — a corrupted or tampered download aborts the script instead of
-# shipping a broken engine. Pin $XrayVersion to a fixed release for reproducible
-# builds; 'latest' always re-verifies the digest but tracks upstream.
-#
-# Idempotent: skips re-download when the zip already exists and its hash matches
-# the digest file.
+# Downloads the pinned xray-core assets into Akiroute/Assets from the committed
+# manifest (tools/assets/xray-manifest.json). The archive is verified against
+# BOTH the manifest SHA-256 and the official release digest sidecar; extraction
+# happens in a fresh staging directory and the asset set is installed only after
+# every required entry validated. A failed install restores the previous files.
 param(
-    # Pinned xray-core release tag. This is the version the app's protocol
-    # mappings were verified against (see XrayConfigValidationTests); bump it
-    # ONLY together with digest verification and an engine validation run.
-    # Pass -XrayVersion latest to explicitly track upstream.
-    [string]$XrayVersion = 'v26.3.27'
+    [string]$ManifestPath = (Join-Path $PSScriptRoot 'assets\xray-manifest.json'),
+    [string]$CacheDir = (Join-Path $PSScriptRoot 'cache')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,62 +13,113 @@ $ErrorActionPreference = 'Stop'
 $root    = Split-Path -Parent $PSScriptRoot
 $engine  = Join-Path $root 'Akiroute\Assets\engine'
 $rules   = Join-Path $root 'Akiroute\Assets\rules'
-$extract = Join-Path $PSScriptRoot 'xray-extract'
-$zip     = Join-Path $PSScriptRoot 'xray-windows-64.zip'
-$dgst    = Join-Path $PSScriptRoot 'xray-windows-64.zip.dgst'
 
-New-Item -ItemType Directory -Force -Path $engine, $rules | Out-Null
-
-$base = if ($XrayVersion -eq 'latest') {
-    'https://github.com/XTLS/Xray-core/releases/latest/download'
-} else {
-    "https://github.com/XTLS/Xray-core/releases/download/$XrayVersion"
+if (-not (Test-Path -LiteralPath $ManifestPath)) {
+    throw "Asset manifest not found: $ManifestPath"
 }
 
-if (-not (Test-Path $zip) -or (Get-Item $zip).Length -lt 1000000) {
-    $zipUrl = "$base/Xray-windows-64.zip"
-    Write-Host "Downloading $zipUrl ..."
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing
-} else {
-    Write-Host "Zip already present, reusing: $zip"
-}
-
-# --- Integrity verification against the release's published digest file. ---
-# The .dgst sidecar is "ALGO= <hex>" per line, so the SHA2-256 entry must be
-# matched by key — delegated to Verify-XrayDigest.ps1 (unit-tested in
-# tools/tests/), which also deletes the zip and throws on any mismatch.
-Write-Host "Downloading digest file for verification ..."
-Invoke-WebRequest -Uri "$base/Xray-windows-64.zip.dgst" -OutFile $dgst -UseBasicParsing
-
-& (Join-Path $PSScriptRoot 'Verify-XrayDigest.ps1') -ZipPath $zip -DigestPath $dgst
-
-Write-Host 'Extracting ...'
-if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
-Expand-Archive -Path $zip -DestinationPath $extract -Force
-
-$map = @{
-    'xray.exe'    = $engine
-    'wintun.dll'  = $engine
-    'geoip.dat'   = $rules
-    'geosite.dat' = $rules
-}
-$missing = @()
-foreach ($name in $map.Keys) {
-    $srcFile = Join-Path $extract $name
-    if (Test-Path $srcFile) {
-        Copy-Item $srcFile (Join-Path $map[$name] $name) -Force
-        Write-Host ("OK  " + (Join-Path $map[$name] $name) + "  " + (Get-Item $srcFile).Length + " bytes")
-    } else {
-        $missing += $name
+$manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+foreach ($field in 'version', 'url', 'sha256', 'required') {
+    if (-not $manifest.PSObject.Properties[$field]) {
+        throw "Manifest is missing required field '$field'."
     }
 }
 
-# A build without a required asset produces a broken app; fail loudly.
-if ($missing.Count -gt 0) {
-    Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
-    throw ("Required asset(s) missing from the archive: " + ($missing -join ', '))
+if ($manifest.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Manifest sha256 is not a 64-character hex digest."
 }
 
-# Cleanup extraction dir (keep the zip + digest for idempotent re-runs)
-Remove-Item $extract -Recurse -Force
+$version = [string]$manifest.version
+$zipName = "xray-$version-win64.zip"
+New-Item -ItemType Directory -Force -Path $CacheDir, $engine, $rules | Out-Null
+$zip = Join-Path $CacheDir $zipName
+
+if (-not (Test-Path -LiteralPath $zip) -or (Get-Item -LiteralPath $zip).Length -lt 1000000) {
+    Write-Host "Downloading $($manifest.url) ..."
+    Invoke-WebRequest -Uri $manifest.url -OutFile $zip -UseBasicParsing -TimeoutSec 300
+} else {
+    Write-Host "Using cached archive: $zip"
+}
+
+$actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $manifest.sha256.ToLowerInvariant()) {
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    throw "Archive SHA-256 $actual does not match the manifest ($($manifest.sha256)). The download was deleted."
+}
+
+# Cross-check the official sidecar as well; keeps corruption/tampering detection
+# independent from the locally committed manifest.
+$dgst = Join-Path $CacheDir "$zipName.dgst"
+$sidecarUrl = $manifest.url + '.dgst'
+if ($manifest.url -notlike '*.zip') {
+    $sidecarUrl = $manifest.url + '.dgst'
+}
+Write-Host 'Downloading the official digest sidecar for cross-checking ...'
+Invoke-WebRequest -Uri $sidecarUrl -OutFile $dgst -UseBasicParsing -TimeoutSec 120
+& (Join-Path $PSScriptRoot 'Verify-XrayDigest.ps1') -ZipPath $zip -DigestPath $dgst
+
+$staging = Join-Path $PSScriptRoot ("xray-staging-" + [guid]::NewGuid().ToString('N'))
+try {
+    Write-Host 'Extracting into a fresh staging directory ...'
+    Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force
+
+    $missing = @()
+    foreach ($name in $manifest.required) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staging $name))) {
+            $missing += $name
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw ("Required asset(s) missing from the archive: " + ($missing -join ', '))
+    }
+
+    # Install with per-file backups; a partial failure restores everything.
+    $map = @{
+        'xray.exe'    = $engine
+        'geoip.dat'   = $rules
+        'geosite.dat' = $rules
+    }
+
+    $backups = @()
+    $installed = @()
+    try {
+        foreach ($name in $manifest.required) {
+            if (-not $map.ContainsKey($name)) {
+                continue
+            }
+            $source = Join-Path $staging $name
+            $target = Join-Path $map[$name] $name
+            $backup = $target + '.bak-' + [guid]::NewGuid().ToString('N')
+            if (Test-Path -LiteralPath $target) {
+                Copy-Item -LiteralPath $target -Destination $backup -Force
+                $backups += @{ Target = $target; Backup = $backup }
+            }
+            Copy-Item -LiteralPath $source -Destination $target -Force
+            $installed += $target
+            Write-Host ("OK  {0}  {1} bytes" -f $target, (Get-Item -LiteralPath $target).Length)
+        }
+    }
+    catch {
+        foreach ($entry in $backups) {
+            if (Test-Path -LiteralPath $entry.Backup) {
+                Copy-Item -LiteralPath $entry.Backup -Destination $entry.Target -Force
+            }
+        }
+        foreach ($file in $installed) {
+            if (-not ($backups | Where-Object { $_.Target -eq $file })) {
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            }
+        }
+        throw
+    }
+    finally {
+        foreach ($entry in $backups) {
+            Remove-Item -LiteralPath $entry.Backup -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+finally {
+    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host 'Done.'

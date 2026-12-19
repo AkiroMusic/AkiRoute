@@ -125,9 +125,17 @@ public static partial class NodeLinkParser
         var @params = NewParams();
         AddString(@params, "uuid", GetString(obj, "id"));
         AddString(@params, "alterId", GetString(obj, "aid"));
-        var tls = GetString(obj, "tls");
-        var scy = GetString(obj, "scy");
-        AddString(@params, "security", !string.IsNullOrEmpty(tls) ? tls : scy);
+        // The VMess JSON carries the cipher in "scy" and TLS state in "tls";
+        // storing them in separate params keeps both lossless (legacy documents
+        // that overloaded "security" are read by the normalizer).
+        AddString(@params, "cipher", GetString(obj, "scy"));
+        if (string.Equals(GetString(obj, "tls"), "tls", StringComparison.OrdinalIgnoreCase))
+        {
+            AddString(@params, "security", "tls");
+        }
+        AddString(@params, "sni", GetString(obj, "sni"));
+        AddString(@params, "fingerprint", GetString(obj, "fp"));
+        AddString(@params, "alpn", GetString(obj, "alpn"));
         AddString(@params, "network", GetString(obj, "net"));
         AddString(@params, "headerType", GetString(obj, "type"));
         AddString(@params, "host", GetString(obj, "host"));
@@ -260,13 +268,26 @@ public static partial class NodeLinkParser
 
     /// <summary>
     /// Parses a bare host (no port): a bracketed IPv6 literal "[::1]" or a
-    /// colon-free hostname. Returns false when a port separator is present —
-    /// that form belongs to <see cref="TryParseHostPort"/> (in NodeLinkParser).
+    /// colon-free hostname. A URI path suffix is stripped first (the official
+    /// hysteria2 URI scheme appends "/?key=value" after the host). Returns
+    /// false when a port separator is present — that form belongs to
+    /// <see cref="TryParseHostPort"/> (in NodeLinkParser).
     /// </summary>
     private static bool TryParseHostOnly(string hostPort, out string address)
     {
         address = string.Empty;
         if (string.IsNullOrEmpty(hostPort))
+        {
+            return false;
+        }
+
+        var slash = hostPort.IndexOf('/');
+        if (slash >= 0)
+        {
+            hostPort = hostPort[..slash];
+        }
+
+        if (hostPort.Length == 0)
         {
             return false;
         }

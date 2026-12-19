@@ -130,7 +130,8 @@ public class ClashConfigParserTests
         Assert.Equal(443, vmess.Port);
         Assert.Equal("11111111-1111-1111-1111-111111111111", Str(vmess, "uuid"));
         Assert.Equal(0, Int(vmess, "alterId"));
-        Assert.Equal("auto", Str(vmess, "security"));
+        Assert.Equal("auto", Str(vmess, "cipher"));
+        Assert.False(vmess.ExtraParams!.ContainsKey("security"));
         Assert.True(Bool(vmess, "tls"));
         Assert.Equal("ws", Str(vmess, "network"));
         Assert.Equal("/vmess", Str(vmess, "path"));
@@ -290,5 +291,49 @@ public class ClashConfigParserTests
 
         var trojan = ByName(result, "Trojan-coerce");
         Assert.True(Bool(trojan, "allowInsecure"));
+    }
+
+    [Fact]
+    public void Parse_RemovedHttpTransportProxies_AreSkippedAtImport()
+    {
+        // The bundled engine removed HTTP/H2 transport (migrated to XHTTP):
+        // Clash proxies carrying network h2/http are skipped, supported
+        // transports in the same document still import.
+        var yaml = """
+            proxies:
+              - name: "Vless-H2"
+                type: vless
+                server: 203.0.113.40
+                port: 443
+                uuid: 11111111-1111-1111-1111-111111111111
+                network: h2
+
+              - name: "Vmess-Http"
+                type: vmess
+                server: 203.0.113.41
+                port: 443
+                uuid: 11111111-1111-1111-1111-111111111111
+                alterId: 0
+                cipher: auto
+                network: http
+
+              - name: "Vless-Ws"
+                type: vless
+                server: 203.0.113.42
+                port: 443
+                uuid: 11111111-1111-1111-1111-111111111111
+                network: ws
+                ws-opts:
+                  path: /ws
+            """;
+
+        var result = ClashConfigParser.Parse(yaml);
+
+        var ws = ByName(result, "Vless-Ws");
+        Assert.Equal("ws", Str(ws, "network"));
+        // Only the supported-transport proxy survives; both removed-transport
+        // proxies (h2 and http) are skipped.
+        Assert.Single(result);
+        Assert.DoesNotContain(result, n => n.Name is "Vless-H2" or "Vmess-Http");
     }
 }

@@ -28,7 +28,7 @@ public class ProxyStatusViewModelTests
 
         Assert.False(vm.IsRunning);
         Assert.False(vm.IsStarting);
-        Assert.Equal("No node selected", vm.LastError);
+        Assert.Equal(Akiroute.Helpers.Loc.Get("Status.NoNodeSelected"), vm.LastError);
     }
 
     [Fact]
@@ -61,19 +61,19 @@ public class ProxyStatusViewModelTests
     }
 
     [Fact]
-    public void SampleTrafficOnce_ComputesThroughputFromFileGrowth()
+    public void SampleActivityOnce_ComputesLogGrowth()
     {
         using var xray = NewXray();
         var script = new Queue<long>(new long[] { 0, 500, 1200 });
         var vm = NewViewModel(xray, new AppSettings(), () => script.Dequeue());
 
-        vm.SampleTrafficOnce();
-        vm.SampleTrafficOnce();
+        vm.SampleActivityOnce();
+        vm.SampleActivityOnce();
 
         Assert.Equal(2, vm.TrafficSeries.Count);
         Assert.Equal(0, vm.TrafficSeries[0]);
         Assert.Equal(500, vm.TrafficSeries[1]);
-        Assert.Equal(500, vm.ThroughputBytesPerSecond);
+        Assert.Equal(500, vm.LogActivityBytesPerSample);
     }
 
     [Fact]
@@ -183,7 +183,7 @@ public class ProxyStatusViewModelTests
     }
 
     /// <summary>
-    /// Drives SampleTrafficOnce through scripted fileSizeProvider values:
+    /// Drives SampleActivityOnce through scripted fileSizeProvider values:
     /// increasing sizes, then a decrease (log rotation), then more increases
     /// past 60 samples. Asserts the series never exceeds TrafficSeriesCapacity
     /// and every delta is non-negative (negative deltas clamp to zero).
@@ -218,10 +218,10 @@ public class ProxyStatusViewModelTests
             return sizes[^1];
         });
 
-        // Drive SampleTrafficOnce for every scripted value.
+        // Drive SampleActivityOnce for every scripted value.
         for (var i = 0; i < sizes.Count; i++)
         {
-            vm.SampleTrafficOnce();
+            vm.SampleActivityOnce();
         }
 
         // The series must never exceed the production cap.

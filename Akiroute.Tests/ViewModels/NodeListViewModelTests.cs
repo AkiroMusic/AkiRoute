@@ -15,6 +15,34 @@ public class NodeListViewModelTests
     private const string SsLink = "ss://YWVzLTI1Ni1nY206dGVzdHBhc3MxMjM=@example.com:8388#Tokyo%20SS";
 
     [Fact]
+    public async Task PingAllAsync_Hysteria2_IsMarkedUnsupportedWithoutAProbe()
+    {
+        var counter = new CountingTester();
+        var vm = new NodeListViewModel(new AppSettings(), new PingService(counter), static action => action());
+        var node = new ProxyNode { Name = "hy", Type = "hysteria2", Address = "127.0.0.1", Port = 443 };
+        vm.AddNode(node);
+
+        await vm.PingAllAsync();
+
+        Assert.Equal(PingService.PingUnsupported, node.PingMs);
+        Assert.Equal(0, counter.ProbeCount);
+    }
+
+    [Fact]
+    public async Task AutoPing_RaisesPresentationChanged()
+    {
+        var settings = new AppSettings { AutoPingMinutes = 5 };
+        var vm = NewViewModel(settings);
+        vm.AddNode(new ProxyNode { Name = "ss", Type = "ss", Address = "203.0.113.10", Port = 8388 });
+        var raised = 0;
+        vm.PresentationChanged += (_, _) => raised++;
+
+        await vm.RunAutoPingIfDueAsync(DateTimeOffset.Now);
+
+        Assert.True(raised > 0);
+    }
+
+    [Fact]
     public async Task PingAllAsync_SetsAndClearsIsPinging()
     {
         var vm = NewViewModel(new AppSettings());
@@ -548,8 +576,9 @@ public class NodeListViewModelTests
         var entry = Assert.Single(settings.Subscriptions);
         Assert.NotNull(entry.LastUpdated);
 
-        // S1 + S2 (from first import) + S3 (new) = 3 nodes total.
-        Assert.Equal(3, settings.Nodes.Count);
+        // Re-importing the same URL replaces the feed: S2 is stale and removed,
+        // S3 is new, so the feed owns S1 + S3 = 2 nodes (no append duplicates).
+        Assert.Equal(2, settings.Nodes.Count);
     }
 
     // ── UpdateSubscriptionAsync ─────────────────────────────────────
@@ -592,8 +621,8 @@ public class NodeListViewModelTests
         Assert.Contains(settings.Nodes, n => n.Address == "third.com" && n.SourceSubscriptionId == entry.Id);
 
         // Verify the summary counts.
-        Assert.Contains("1 added", result);
-        Assert.Contains("1 removed", result);
+        Assert.Contains(string.Format(Akiroute.Helpers.Loc.Get("Info.SubUpdated"), 1, 1), result);
+        Assert.Contains(string.Format(Akiroute.Helpers.Loc.Get("Info.SubUpdated"), 1, 1), result);
     }
 
     [Fact]
@@ -646,8 +675,8 @@ public class NodeListViewModelTests
         Assert.Equal("newpass456", node.ExtraParams?["password"]?.ToJsonString().Trim('"'));
         Assert.Equal("Rotated", node.Name);
         Assert.Equal(entry.Id, node.SourceSubscriptionId);
-        Assert.Contains("1 added", result);
-        Assert.Contains("1 removed", result);
+        Assert.Contains(string.Format(Akiroute.Helpers.Loc.Get("Info.SubUpdated"), 1, 1), result);
+        Assert.Contains(string.Format(Akiroute.Helpers.Loc.Get("Info.SubUpdated"), 1, 1), result);
     }
 
     [Fact]
@@ -668,8 +697,8 @@ public class NodeListViewModelTests
 
         Assert.Same(original, Assert.Single(settings.Nodes));
         Assert.Equal("Renamed", original.Name);
-        Assert.Contains("0 added", result);
-        Assert.Contains("0 removed", result);
+        Assert.Contains(string.Format(Akiroute.Helpers.Loc.Get("Info.SubUpdated"), 0, 0), result);
+        Assert.Contains(string.Format(Akiroute.Helpers.Loc.Get("Info.SubUpdated"), 0, 0), result);
     }
 
     [Fact]
@@ -738,8 +767,11 @@ public class NodeListViewModelTests
             Task.FromResult($"ss://{SsUserInfo}@example.com:8388#Second");
         await vm.ImportSubscriptionAsync("https://feed.example.com/sub");
 
+        // Re-importing the same URL is a feed refresh: the fingerprint is
+        // unchanged, so the node instance survives and only its display name
+        // is synced to the provider's latest value.
         var node = Assert.Single(settings.Nodes);
-        Assert.Equal("First", node.Name);
+        Assert.Equal("Second", node.Name);
     }
 
     [Fact]
@@ -797,6 +829,6 @@ public class NodeListViewModelTests
         // LastUpdated unchanged.
         Assert.Equal(preUpdate, entry.LastUpdated);
         // Result string indicates failure.
-        Assert.Contains("Subscription fetch failed", result);
+        Assert.Contains(Akiroute.Helpers.Loc.Get("Error.SubFetchFailed").Split(":")[0], result);
     }
 }

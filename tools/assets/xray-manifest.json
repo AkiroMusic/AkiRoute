@@ -1,0 +1,13 @@
+{
+  "platform": "windows",
+  "arch": "amd64",
+  "version": "v26.3.27",
+  "url": "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-64.zip",
+  "sha256": "d004c39288ce9ada487c6f398c7c545f7d749e44bdfdd59dbc9f865afba4e1ad",
+  "required": [
+    "xray.exe",
+    "geoip.dat",
+    "geosite.dat"
+  ],
+  "notes": "Provenance: expected SHA-256 re-read from the official v26.3.27 Xray-windows-64.zip.dgst on 2026-11-21 and matched the digest verified by CI run 43092179124."
+}

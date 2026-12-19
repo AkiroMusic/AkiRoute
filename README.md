@@ -2,12 +2,12 @@
 
 [![Website](https://img.shields.io/badge/site-akiromusic.github.io-6D82FF)](https://akiromusic.github.io/AkiRoute/)
 [![License: Proprietary](https://img.shields.io/badge/License-Proprietary-red.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-blue.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-blue.svg)]()
 [![Framework](https://img.shields.io/badge/Framework-WinUI%203%20%2F%20.NET%2010-purple.svg)]()
 
 > **A local proxy routing tool for Windows** — a native WinUI 3 desktop client
 > with a clean, Apple/Google-grade interface. Built from scratch on top of
-> `xray-core`, with per-process routing, node management, and real-time traffic
+> `xray-core`, with per-process routing, node management, and connection-log
 > monitoring. **For learning and communication purposes only.**
 
 ---
@@ -21,6 +21,14 @@
 > jurisdictions — **you are solely responsible for complying with your local
 > laws**. See the [LICENSE](LICENSE) for full terms.
 
+> **Maintenance ended at v1.0.0 (final release).** This project has reached its
+> final version — no further feature updates are planned. Security-relevant
+> fixes will be considered case by case, best effort. Downloading via GitHub
+> Releases and forking via the GitHub fork feature are explicitly welcome for
+> non-commercial learning purposes (see the exemption clause in the
+> [LICENSE](LICENSE)). The repository stays public and is **not archived**;
+> issues and pull requests are read, but a response is not guaranteed.
+
 ---
 
 ## Features
@@ -29,7 +37,7 @@
   - Import nodes from links (`vless://`, `vmess://`, `ss://`, `trojan://`,
     `hysteria2://`) or **Clash YAML** configs
   - Import from subscription URLs (with optional auto-update)
-  - Concurrent latency testing (ping) with per-node results
+  - Concurrent TCP-connect latency testing (UDP-only Hysteria2 is marked unsupported by this probe)
   - Node search and edit
 - **Per-Process Routing**
   - Route each running process to **Proxy / Direct / Block**
@@ -38,11 +46,14 @@
 - **Proxy Engine**
   - Local HTTP/SOCKS5 listener (default port `3333`, auto-migrates on conflict)
   - Routing modes: Global / Rule / Direct Only / Process Only
-  - Real-time traffic chart
+  - Connection log activity chart (access-log growth, not network throughput)
   - Engine: bundled [xray-core](https://github.com/XTLS/Xray-core). Supported
     outbounds: VLESS / VMess / Shadowsocks / Trojan / Hysteria2 (via the
-    engine's `hysteria` outbound, version 2). TUIC is **not** supported by the
-    bundled engine and is rejected at import. Certificate-skip flags
+    engine's `hysteria` outbound, version 2). Supported transports: tcp / ws /
+    grpc / httpupgrade — the HTTP/H2 transport was **removed** from the bundled
+    engine (migrated to XHTTP), so links carrying it are rejected at import.
+    TUIC is **not** supported by the bundled engine and is rejected at import.
+    Certificate-skip flags
     (`allowInsecure` / `skip-cert-verify` / `insecure`) are not supported by
     the engine either — nodes requesting them import with a warning and may
     fail to connect
@@ -81,11 +92,10 @@
 
 ## Screenshots
 
-| Nodes | Processes | Settings |
-|---|---|---|
-| Node list, search, ping, import | Per-process Proxy/Direct/Block | Mode, port, theme, auto-update |
-
-*(Run the app to see the full UI — the sidebar brand logo is the Akiroute mascot.)*
+The main window has four panels — **Nodes** (list, search, latency test,
+import), **Processes** (per-process Proxy/Direct/Block), **Logs**, and
+**Settings** (mode, port, theme, subscriptions). Run the packaged app to see
+the full UI — the sidebar brand logo is the AkiRoute mascot.
 
 ---
 
@@ -93,17 +103,47 @@
 
 | Item | Requirement |
 |---|---|
-| OS | Windows 10 (build 17763+) or Windows 11 |
+| OS | Windows 11 x64 (verified); Windows 10 1809+ x64 supported but not yet verified |
 | SDK | .NET 10 SDK (for building from source) |
-| Architecture | x64 (x86 / ARM64 also supported) |
+| Architecture | x64 (verified). x86/ARM64 are source-build targets; bundled engine assets are x64-only |
 | Engine assets | Downloaded by `tools/fetch-assets.ps1` (xray-core + geo rules) |
+
+---
+
+## Download & Verify
+
+Get the latest package from
+[GitHub Releases](https://github.com/AkiroMusic/AkiRoute/releases/latest):
+
+- `Akiroute-<version>-win-x64.zip` — self-contained app (includes
+  `manifest.json`, `THIRD-PARTY-NOTICES.md`, and `LICENSE`)
+- `Akiroute-<version>-win-x64.zip.sha256` — SHA-256 digest sidecar
+
+Verify the download before unpacking:
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\Akiroute-<version>-win-x64.zip -Algorithm SHA256
+# compare the hash with the value in the .sha256 sidecar
+```
+
+```bash
+# Linux / macOS / Git Bash
+sha256sum -c Akiroute-<version>-win-x64.zip.sha256
+```
+
+Verify the bundled engine matches the pinned digest:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/Verify-XrayDigest.ps1
+```
 
 ---
 
 ## Build & Run
 
 ```bash
-# 1. Fetch the xray engine assets (xray.exe, wintun.dll, geoip.dat, geosite.dat)
+# 1. Fetch the xray engine assets (xray.exe, geoip.dat, geosite.dat)
 powershell -ExecutionPolicy Bypass -File tools/fetch-assets.ps1
 
 # 2. Build (x64)
@@ -119,8 +159,11 @@ dotnet test Akiroute.Tests/Akiroute.Tests.csproj -p:Platform=x64
 ### Release Publish
 
 ```bash
-# Self-contained publish (bundles WindowsAppSDK runtime + engine assets)
-dotnet publish Akiroute/Akiroute.csproj -c Release -p:Platform=x64 -o <output-dir>
+# Self-contained publish (bundles .NET runtime + WindowsAppSDK + engine assets)
+dotnet publish Akiroute/Akiroute.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -o <output-dir>
+
+# Or build the release ZIP with manifest, notices and SHA256
+powershell -ExecutionPolicy Bypass -File tools/package.ps1 -Version <version>
 ```
 
 Measured on x64: output ≈ 208 MB total (bundled engine assets ≈ 35 MB + geo rules
@@ -139,8 +182,8 @@ verified.
 > an `object`-sender generic handler; its ABI marshalling fails under AOT
 > ("Value does not fall within the expected range"). Fixing requires migrating
 > the ~30 `x:Bind` bindings in MainWindow to classic event/property wiring —
-> tracked as roadmap work. The self-contained Release publish above remains
-> the validated deployment path.
+> not planned for this final release. The self-contained Release publish above
+> remains the validated deployment path.
 
 Or open `Akiroute.slnx` in Visual Studio 2026+, select **x64** platform, and press **F5**.
 
@@ -171,10 +214,10 @@ Delete this file to reset to factory defaults.
 
 ---
 
-## Roadmap *(backlog, not yet implemented)*
+## Roadmap *(not planned — maintenance ended)*
 
-Ideas ranked by user value ÷ implementation cost, informed by v2rayN /
-Clash Verge Rev / FlClash / Proxifier:
+The project is closed at v1.0.0. The items below are preserved as a historical
+record of ideas that were considered but **will not be implemented**:
 
 - Real-time connections viewer (per-process traffic via xray stats API)
 - Update checker
@@ -188,7 +231,7 @@ Clash Verge Rev / FlClash / Proxifier:
 | Layer | Technology |
 |---|---|
 | UI | WinUI 3 (Windows App SDK 1.8, self-contained) |
-| Language | C# / .NET 10 (self-contained publish; Native AOT pending, see roadmap) |
+| Language | C# / .NET 10 (self-contained publish; Native AOT not planned — final release) |
 | Engine | [xray-core](https://github.com/XTLS/Xray-core) |
 | MVVM | CommunityToolkit.Mvvm 8.4 |
 | Config parsing | YamlDotNet |
@@ -206,8 +249,9 @@ Akiroute/
 │   ├── Services/             # XrayService, NodeLinkParser, PingService...
 │   ├── ViewModels/           # MainWindowViewModel, NodeListViewModel...
 │   └── Views/                # MainWindow, dialogs, controls
-├── Akiroute.Tests/           # xUnit test suite (282 tests)
-├── tools/fetch-assets.ps1    # Engine asset downloader
+├── Akiroute.Tests/           # xUnit test suite (386 tests, 0 skipped: engine verification cases execute)
+├── tools/fetch-assets.ps1    # Engine asset downloader (pinned manifest, digest-verified)
+├── tools/package.ps1         # Release package builder (manifest + SHA256)
 ├── tools/Verify-XrayDigest.ps1 # Release digest-sidecar verifier (SHA2-256)
 └── LICENSE
 ```
@@ -239,12 +283,12 @@ risk and responsibility.
 # AkiRoute（Windows 本地代理路由工具）
 
 [![License: Proprietary](https://img.shields.io/badge/License-Proprietary-red.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-blue.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-blue.svg)]()
 [![Framework](https://img.shields.io/badge/Framework-WinUI%203%20%2F%20.NET%2010-purple.svg)]()
 
 > **Windows 本地代理路由工具** —— 从零构建于 `xray-core` 之上的原生 WinUI 3
 > 桌面客户端，拥有干净、Apple/Google 级别的界面，提供进程级分流、节点管理与
-> 实时流量监控。**仅供学习与交流使用。**
+> 连接日志监控。**仅供学习与交流使用。**
 
 ---
 
@@ -253,6 +297,11 @@ risk and responsibility.
 > 本项目是 **Akiro** 的**个人学习项目**，仅用于**学习、学术研究与技术
 > 交流**。**禁止**商业使用、再分发或生产部署。代理相关技术在某些司法辖区
 > 可能受到限制，**请自行遵守所在地法律法规**。完整条款见 [LICENSE](LICENSE)。
+
+> **维护已于 v1.0.0（最终版本）终止。** 项目已定稿，不再接受功能更新；与安全
+> 相关的修复将酌情、尽力处理。欢迎通过 GitHub Releases 下载、通过 GitHub fork
+> 功能复制本仓库用于非商业学习目的（见 [LICENSE](LICENSE) 中的豁免条款）。
+> 仓库保持公开、**不归档**；Issue 与 PR 会查看，但不保证回复。
 
 ---
 
@@ -271,10 +320,12 @@ risk and responsibility.
 - **代理引擎**
   - 本地 HTTP/SOCKS5 监听端口（默认 `3333`，冲突时自动迁移）
   - 路由模式：全局 / 规则 / 仅直连 / 仅进程
-  - 实时流量图表
+  - 连接日志活动图表（access log 增长量，非网络吞吐）
   - 引擎：内置 [xray-core](https://github.com/XTLS/Xray-core)。支持的出站协议：
     VLESS / VMess / Shadowsocks / Trojan / Hysteria2（经由引擎的 `hysteria`
-    出站，version 2）。TUIC **不被**内置引擎支持，导入时即被拒绝。跳过证书验证的
+    出站，version 2）。支持的传输层：tcp / ws / grpc / httpupgrade —— HTTP/H2
+    传输已被内置引擎**移除**（迁移至 XHTTP），携带该传输的链接在导入时即被拒绝。
+    TUIC **不被**内置引擎支持，导入时即被拒绝。跳过证书验证的
     选项（`allowInsecure` / `skip-cert-verify` / `insecure`）同样不被引擎支持——
     相关节点导入时会提示警告，且可能无法连接
 - **隐私与体验**
@@ -306,11 +357,9 @@ risk and responsibility.
 
 ## 界面预览
 
-| 节点 | 进程 | 设置 |
-|---|---|---|
-| 节点列表、搜索、延迟测试、导入 | 按进程设置 代理/直连/阻止 | 模式、端口、主题、自动更新 |
-
-*（启动应用即可查看完整界面——侧边栏品牌 Logo 为 Akiroute 吉祥物。）*
+主窗口包含四个面板——**节点**（列表、搜索、延迟测试、导入）、**进程**
+（按进程设置 代理/直连/阻止）、**日志** 与 **设置**（模式、端口、主题、订阅）。
+启动打包后的应用即可查看完整界面——侧边栏品牌 Logo 为 AkiRoute 吉祥物。
 
 ---
 
@@ -318,17 +367,47 @@ risk and responsibility.
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Windows 10（内部版本 17763+）或 Windows 11 |
+| 操作系统 | Windows 11 x64（已验证）；Windows 10 1809+ x64 声明支持但尚未验证 |
 | SDK | .NET 10 SDK（用于从源码构建） |
-| 架构 | x64（同时支持 x86 / ARM64） |
+| 架构 | x64（已验证）。x86 / ARM64 为源码构建目标；内置引擎资源仅提供 x64 |
 | 引擎资源 | 由 `tools/fetch-assets.ps1` 下载（xray-core + geo 规则） |
+
+---
+
+## 下载与校验
+
+从 [GitHub Releases](https://github.com/AkiroMusic/AkiRoute/releases/latest)
+获取最新发布包：
+
+- `Akiroute-<version>-win-x64.zip` —— 自包含应用（含 `manifest.json`、
+  `THIRD-PARTY-NOTICES.md` 与 `LICENSE`）
+- `Akiroute-<version>-win-x64.zip.sha256` —— SHA-256 摘要校验文件
+
+解压前先校验下载完整性：
+
+```powershell
+# Windows（PowerShell）
+Get-FileHash .\Akiroute-<version>-win-x64.zip -Algorithm SHA256
+# 将结果与 .sha256 文件中的值比对
+```
+
+```bash
+# Linux / macOS / Git Bash
+sha256sum -c Akiroute-<version>-win-x64.zip.sha256
+```
+
+校验内置引擎与固定摘要一致：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/Verify-XrayDigest.ps1
+```
 
 ---
 
 ## 构建与运行
 
 ```bash
-# 1. 下载 xray 引擎资源（xray.exe、wintun.dll、geoip.dat、geosite.dat）
+# 1. 下载 xray 引擎资源（xray.exe、geoip.dat、geosite.dat）
 powershell -ExecutionPolicy Bypass -File tools/fetch-assets.ps1
 
 # 2. 构建（x64）
@@ -344,8 +423,11 @@ dotnet test Akiroute.Tests/Akiroute.Tests.csproj -p:Platform=x64
 ### 发布
 
 ```bash
-# 自包含发布（打包 WindowsAppSDK 运行时 + 引擎资源）
-dotnet publish Akiroute/Akiroute.csproj -c Release -p:Platform=x64 -o <output-dir>
+# 自包含发布（打包 .NET 运行时 + WindowsAppSDK + 引擎资源）
+dotnet publish Akiroute/Akiroute.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -o <output-dir>
+
+# 或生成带清单、第三方声明与 SHA256 的发布 ZIP
+powershell -ExecutionPolicy Bypass -File tools/package.ps1 -Version <version>
 ```
 
 x64 实测：输出约 208 MB（捆绑引擎资源约 35 MB + geo 规则约 29 MB，与主程序
@@ -359,7 +441,7 @@ x64 实测：输出约 208 MB（捆绑引擎资源约 35 MB + geo 规则约 29 M
 > 剩余阻塞点（已精确定位）：XAML 编译器生成的每窗口绑定类在惰性初始化时以
 > `object`-sender 泛型处理器订阅 `Window.Activated`，其 ABI 封送在 AOT 下失败
 > （"Value does not fall within the expected range"）。修复需要把 MainWindow
-> 中约 30 处 `x:Bind` 绑定迁移为经典事件/属性绑定 —— 已列入路线图。上述
+> 中约 30 处 `x:Bind` 绑定迁移为经典事件/属性绑定 —— 最终版本不再安排。上述
 > 自包含 Release 发布仍是经过验证的部署方式。
 
 或者使用 Visual Studio 2026+ 打开 `Akiroute.slnx`，选择 **x64** 平台，按 **F5** 运行。
@@ -390,10 +472,9 @@ x64 实测：输出约 208 MB（捆绑引擎资源约 35 MB + geo 规则约 29 M
 
 ---
 
-## 路线图 *（待办，尚未实现）*
+## 路线图 *（不再计划 —— 维护已终止）*
 
-按 用户价值 ÷ 实现成本 排序，参考 v2rayN / Clash Verge Rev / FlClash /
-Proxifier：
+项目已在 v1.0.0 收官。以下条目仅作为历史记录保留，**不会再实现**：
 
 - 实时连接查看器（通过 xray stats API 的每进程流量）
 - 更新检查器
@@ -407,7 +488,7 @@ Proxifier：
 | 分层 | 技术 |
 |---|---|
 | UI | WinUI 3（Windows App SDK 1.8，自包含） |
-| 语言 | C# / .NET 10（自包含发布；Native AOT 待支持，见路线图） |
+| 语言 | C# / .NET 10（自包含发布；Native AOT 不再计划——最终版本） |
 | 引擎 | [xray-core](https://github.com/XTLS/Xray-core) |
 | MVVM | CommunityToolkit.Mvvm 8.4 |
 | 配置解析 | YamlDotNet |
@@ -425,8 +506,9 @@ Akiroute/
 │   ├── Services/             # XrayService、NodeLinkParser、PingService...
 │   ├── ViewModels/           # MainWindowViewModel、NodeListViewModel...
 │   └── Views/                # MainWindow、对话框、控件
-├── Akiroute.Tests/           # xUnit 测试套件（282 个测试）
-├── tools/fetch-assets.ps1    # 引擎资源下载器
+├── Akiroute.Tests/           # xUnit 测试套件（386 个测试，0 跳过：引擎验证用例均执行）
+├── tools/fetch-assets.ps1    # 引擎资源下载器（清单固定 + 摘要校验）
+├── tools/package.ps1         # 发布包构建（清单 + SHA256）
 ├── tools/Verify-XrayDigest.ps1 # 发布 digest 校验器（SHA2-256）
 └── LICENSE
 ```

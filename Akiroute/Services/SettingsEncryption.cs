@@ -27,7 +27,7 @@ namespace Akiroute.Services;
 public static class SettingsEncryption
 {
     /// <summary>Format marker inside the wrapper document.</summary>
-    private const string FormatMarker = "akiroute-encrypted-v1";
+    internal const string FormatMarker = "akiroute-encrypted-v1";
 
     /// <summary>
     /// Application-specific salt for DPAPI. NOT a secret — it only prevents

@@ -13,6 +13,9 @@ public sealed class PingService
     /// <summary>Maximum number of in-flight probes (plan: 并发上限 10).</summary>
     private const int MaxConcurrency = 10;
 
+    /// <summary>Sentinel for protocols the TCP probe cannot measure (UDP-only).</summary>
+    public const int PingUnsupported = -2;
+
     private readonly IProxyTester _tester;
     private readonly SemaphoreSlim _gate;
 
@@ -72,6 +75,13 @@ public sealed class PingService
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // Hysteria 2 is UDP/QUIC based; a TCP connect says nothing about it.
+            if (string.Equals(node.Type, "hysteria2", StringComparison.Ordinal))
+            {
+                node.PingMs = PingUnsupported;
+                return;
+            }
+
             var latency = await _tester.MeasureAsync(node, cancellationToken).ConfigureAwait(false);
             if (latency is long measured)
             {

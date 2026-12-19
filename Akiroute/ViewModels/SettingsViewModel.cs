@@ -21,6 +21,13 @@ public partial class SettingsViewModel : ObservableObject
 {
     private readonly Action<Action> _runOnUiThread;
 
+    /// <summary>
+    /// Shared persistence queue; when bound, <see cref="Save"/> captures through
+    /// the coordinator's state-thread boundary (F01) instead of serializing the
+    /// live settings directly. Null keeps the historical direct save (test seam).
+    /// </summary>
+    private readonly SettingsPersistenceCoordinator? _persistence;
+
     /// <summary>Suppresses the Settings round-trip and <see cref="SettingsChanged"/>
     /// while loading/initializing so a refresh never re-triggers a save.</summary>
     private bool _suppressSync;
@@ -89,7 +96,7 @@ public partial class SettingsViewModel : ObservableObject
         get => _port;
         set
         {
-            var clamped = value is >= 1024 and <= 65535 ? value : _port;
+            var clamped = value is >= SettingsValidator.MinPort and <= SettingsValidator.MaxPort ? value : _port;
             if (!SetProperty(ref _port, clamped) || _suppressSync)
             {
                 return;
@@ -273,10 +280,18 @@ public partial class SettingsViewModel : ObservableObject
     /// </summary>
     /// <param name="settings">The application settings singleton.</param>
     /// <param name="runOnUiThread">Executes an action on the UI thread.</param>
-    public SettingsViewModel(AppSettings settings, Action<Action> runOnUiThread)
+    /// <param name="persistence">
+    /// Shared persistence queue for <see cref="Save"/>; null (test seam) saves
+    /// directly through <see cref="SettingsService"/>.
+    /// </param>
+    public SettingsViewModel(
+        AppSettings settings,
+        Action<Action> runOnUiThread,
+        SettingsPersistenceCoordinator? persistence = null)
     {
         Settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _runOnUiThread = runOnUiThread ?? throw new ArgumentNullException(nameof(runOnUiThread));
+        _persistence = persistence;
 
         _suppressSync = true;
         try
@@ -352,9 +367,22 @@ public partial class SettingsViewModel : ObservableObject
     public void Save()
     {
         SaveError = null;
+        if (Settings.AutoSaveBlocked)
+        {
+            SaveError = Loc.Get("Error.SettingsReadOnly");
+            return;
+        }
+
         try
         {
-            if (string.IsNullOrEmpty(ConfigFilePath))
+            if (string.IsNullOrEmpty(ConfigFilePath) && _persistence is not null)
+            {
+                // Deep snapshot taken on the state-thread capture boundary (F01);
+                // the coordinator serializes the write and stays silent while a
+                // restore holds the queue.
+                _persistence.SaveNow();
+            }
+            else if (string.IsNullOrEmpty(ConfigFilePath))
             {
                 SettingsService.Save(Settings);
             }

@@ -94,7 +94,7 @@
 
   <!-- ======================== Traffic Chart ======================== -->
   <data name="TrafficTitle.Text" xml:space="preserve">
-    <value>实时流量</value>
+    <value>连接日志活动</value>
   </data>
   <data name="TrafficEmptyHint.Text" xml:space="preserve">
     <value>暂无数据</value>
@@ -459,6 +459,9 @@
   </data>
 
   <!-- SettingsViewModel save error (for future use) -->
+  <data name="Error.SettingsReadOnly" xml:space="preserve">
+    <value>配置文件处于只读恢复状态（无法安全保存）。请使用恢复功能或修复文件后重启。</value>
+  </data>
   <data name="Error.SaveFailed" xml:space="preserve">
     <value>保存失败: {0}</value>
   </data>
@@ -497,7 +500,7 @@
     <value>启动代理</value>
   </data>
   <data name="Tray.SwitchNode" xml:space="preserve">
-    <value>切换节点 · {0}</value>
+    <value>切换节点</value>
   </data>
   <data name="Tray.ShowWindow" xml:space="preserve">
     <value>显示主窗口</value>
@@ -506,4 +509,31 @@
     <value>退出</value>
   </data>
 
+  <data name="Error.ImportWarnings" xml:space="preserve">
+    <value>已跳过 {0} 个链接/节点（不支持或格式错误）。</value>
+  </data>
+  <data name="EditNodeValidation.TypeUnsupported" xml:space="preserve">
+    <value>请选择内置引擎支持的协议。</value>
+  </data>
+  <data name="EditNodeValidation.TransportUnsupported" xml:space="preserve">
+    <value>内置 Xray 引擎已移除 HTTP/H2 传输（迁移至 XHTTP）。请使用受支持的传输：tcp、ws、grpc 或 httpupgrade。</value>
+  </data>
+  <data name="Info.SelectionCleared" xml:space="preserve">
+    <value>所选节点已被订阅移除，请重新选择节点。</value>
+  </data>
+  <data name="Info.SubUpdateDiscarded" xml:space="preserve">
+    <value>订阅更新已被取代或取消，未修改任何数据。</value>
+  </data>
+  <data name="ProcessCtxFollow.Text" xml:space="preserve">
+    <value>跟随模式（移除规则）</value>
+  </data>
+  <data name="Status.ApplyChanges" xml:space="preserve">
+    <value>应用更改</value>
+  </data>
+  <data name="NodeCardLatencyUnsupported" xml:space="preserve">
+    <value>TCP 不适用</value>
+  </data>
+  <data name="TrafficChart.AutomationProperties.Name" xml:space="preserve">
+    <value>连接日志活动图表</value>
+  </data>
 </root>

@@ -94,7 +94,7 @@
 
   <!-- ======================== Traffic Chart ======================== -->
   <data name="TrafficTitle.Text" xml:space="preserve">
-    <value>Real-time Traffic</value>
+    <value>Connection Log Activity</value>
   </data>
   <data name="TrafficEmptyHint.Text" xml:space="preserve">
     <value>No Data</value>
@@ -459,6 +459,9 @@
   </data>
 
   <!-- SettingsViewModel save error (for future use) -->
+  <data name="Error.SettingsReadOnly" xml:space="preserve">
+    <value>Settings are in read-only recovery because the file could not be saved safely. Use Restore or fix the file, then restart.</value>
+  </data>
   <data name="Error.SaveFailed" xml:space="preserve">
     <value>Save failed: {0}</value>
   </data>
@@ -497,7 +500,7 @@
     <value>Start Proxy</value>
   </data>
   <data name="Tray.SwitchNode" xml:space="preserve">
-    <value>Switch Node · {0}</value>
+    <value>Switch Node</value>
   </data>
   <data name="Tray.ShowWindow" xml:space="preserve">
     <value>Show Window</value>
@@ -506,4 +509,31 @@
     <value>Exit</value>
   </data>
 
+  <data name="Error.ImportWarnings" xml:space="preserve">
+    <value>{0} link(s)/node(s) were skipped (unsupported or malformed).</value>
+  </data>
+  <data name="EditNodeValidation.TypeUnsupported" xml:space="preserve">
+    <value>Select a protocol supported by the bundled engine.</value>
+  </data>
+  <data name="EditNodeValidation.TransportUnsupported" xml:space="preserve">
+    <value>The bundled Xray engine removed the HTTP/H2 transport (migrated to XHTTP). Use a supported transport: tcp, ws, grpc, or httpupgrade.</value>
+  </data>
+  <data name="Info.SelectionCleared" xml:space="preserve">
+    <value>The selected node was removed from the subscription; choose another node.</value>
+  </data>
+  <data name="Info.SubUpdateDiscarded" xml:space="preserve">
+    <value>The subscription update was superseded or cancelled; nothing changed.</value>
+  </data>
+  <data name="ProcessCtxFollow.Text" xml:space="preserve">
+    <value>Follow mode (remove rule)</value>
+  </data>
+  <data name="Status.ApplyChanges" xml:space="preserve">
+    <value>Apply changes</value>
+  </data>
+  <data name="NodeCardLatencyUnsupported" xml:space="preserve">
+    <value>TCP probe N/A</value>
+  </data>
+  <data name="TrafficChart.AutomationProperties.Name" xml:space="preserve">
+    <value>Connection log activity chart</value>
+  </data>
 </root>

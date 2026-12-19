@@ -66,7 +66,7 @@ public class ProcessListViewModelTests
     }
 
     [Fact]
-    public void BuildProcessRules_IncludesOnlyExplicitNonProxyRules_DedupedSortedAndStable()
+    public void BuildProcessRules_IncludesExplicitProxyRules_DedupedSortedAndStable()
     {
         var vm = NewViewModel(NewService(Array.Empty<ProcessMonitorService.ProcessRecord>()));
         vm.Items.Add(new ProcessInfoItem { ProcessName = "chrome.exe", Action = ProcessAction.Direct });
@@ -77,11 +77,13 @@ public class ProcessListViewModelTests
 
         var rules = vm.BuildProcessRules();
 
-        Assert.Equal(2, rules.Count);
+        Assert.Equal(3, rules.Count);
         Assert.Equal("blocked.exe", rules[0].ProcessName);
         Assert.Equal(ProcessAction.Direct, rules[0].Action);
         Assert.Equal("chrome.exe", rules[1].ProcessName);
         Assert.Equal(ProcessAction.Direct, rules[1].Action);
+        Assert.Equal("proxy.exe", rules[2].ProcessName);
+        Assert.Equal(ProcessAction.Proxy, rules[2].Action);
     }
 
     [Fact]
@@ -125,7 +127,7 @@ public class ProcessListViewModelTests
     }
 
     [Fact]
-    public void SetAction_Proxy_RemovesOnlyThatRule()
+    public void SetAction_Proxy_PersistsExplicitProxyAndLeavesOtherRules()
     {
         var settings = new AppSettings();
         settings.ProcessRules.Add(new ProcessRule { ProcessName = "game.exe", Action = ProcessAction.Block });
@@ -134,11 +136,62 @@ public class ProcessListViewModelTests
         var item = new ProcessInfoItem { ProcessName = "GAME.EXE", Action = ProcessAction.Block };
         vm.Items.Add(item);
 
-        // Case-insensitive match: reverting GAME.EXE removes only its rule.
+        // Explicit Proxy is a real rule: in DirectOnly/ProcessOnly it must not
+        // fall through to the mode's direct catch-all.
         vm.SetAction(item, ProcessAction.Proxy);
 
-        var rule = Assert.Single(settings.ProcessRules);
-        Assert.Equal("chrome.exe", rule.ProcessName);
+        Assert.Equal(2, settings.ProcessRules.Count);
+        Assert.Contains(settings.ProcessRules,
+            r => r.ProcessName == "GAME.EXE" && r.Action == ProcessAction.Proxy);
+        Assert.Contains(settings.ProcessRules,
+            r => r.ProcessName == "chrome.exe" && r.Action == ProcessAction.Direct);
+    }
+
+    [Fact]
+    public void ResetAction_RemovesRuleAndReturnsToProxyDefault()
+    {
+        var settings = new AppSettings();
+        settings.ProcessRules.Add(new ProcessRule { ProcessName = "chrome.exe", Action = ProcessAction.Block });
+        var vm = NewViewModel(NewService(Array.Empty<ProcessMonitorService.ProcessRecord>()), settings);
+        var item = new ProcessInfoItem { ProcessName = "chrome.exe", Action = ProcessAction.Block };
+        vm.Items.Add(item);
+
+        vm.ResetAction(item);
+
+        Assert.Empty(settings.ProcessRules);
+        Assert.Equal(ProcessAction.Proxy, item.Action);
+    }
+
+    [Fact]
+    public void ApplyRulesToItems_ReprojectsCachedActionsAfterRestore()
+    {
+        var settings = new AppSettings();
+        var vm = NewViewModel(NewService(Array.Empty<ProcessMonitorService.ProcessRecord>()), settings);
+        var cached = new ProcessInfoItem { ProcessName = "chrome.exe", Action = ProcessAction.Block };
+        vm.Items.Add(cached);
+
+        // Restore replaced the rule table with Direct for this process.
+        settings.ProcessRules.Add(new ProcessRule { ProcessName = "chrome.exe", Action = ProcessAction.Direct });
+        vm.ApplyRulesToItems();
+
+        Assert.Equal(ProcessAction.Direct, cached.Action);
+    }
+
+    [Fact]
+    public void ApplyRulesToItems_SyncsRowsSharingAProcessName()
+    {
+        var settings = new AppSettings();
+        var vm = NewViewModel(NewService(Array.Empty<ProcessMonitorService.ProcessRecord>()), settings);
+        var rowA = new ProcessInfoItem { ProcessName = "chrome.exe", Path = @"C:\chrome.exe", Action = ProcessAction.Proxy };
+        var rowB = new ProcessInfoItem { ProcessName = "chrome.exe", Path = @"C:\chrome.exe", Action = ProcessAction.Block };
+        vm.Items.Add(rowA);
+        vm.Items.Add(rowB);
+        settings.ProcessRules.Add(new ProcessRule { ProcessName = "chrome.exe", Action = ProcessAction.Direct });
+
+        vm.ApplyRulesToItems();
+
+        Assert.Equal(ProcessAction.Direct, rowA.Action);
+        Assert.Equal(ProcessAction.Direct, rowB.Action);
     }
 
     [Fact]
@@ -237,10 +290,10 @@ public class ProcessListViewModelTests
     }
 
     [Fact]
-    public async Task RefreshAsync_UserRevertsToProxy_AndRefreshDoesNotReapplyRule()
+    public async Task RefreshAsync_UserChoosesExplicitProxy_AndRefreshKeepsIt()
     {
-        // Seed a persisted Direct rule, then simulate the user reverting QQ to
-        // Proxy (SetAction rebuilds ProcessRules excluding the Proxy item).
+        // Seed a persisted Direct rule, then simulate the user choosing explicit
+        // Proxy (which is itself a real rule, not rule deletion).
         var settings = new AppSettings();
         settings.ProcessRules.Add(new ProcessRule { ProcessName = "QQ.exe", Action = ProcessAction.Direct });
 
@@ -254,14 +307,16 @@ public class ProcessListViewModelTests
         var qq = Assert.Single(vm.Items);
         Assert.Equal(ProcessAction.Direct, qq.Action);
 
-        // User explicitly reverts to Proxy: SetAction drops the rule entirely.
+        // Explicit Proxy replaces the old rule; it does not fall back to "none".
         vm.SetAction(qq, ProcessAction.Proxy);
-        Assert.Empty(settings.ProcessRules);
+        var proxyRule = Assert.Single(settings.ProcessRules);
+        Assert.Equal(ProcessAction.Proxy, proxyRule.Action);
 
-        // Act: a later refresh must not resurrect the deleted rule.
+        // Act: a later refresh must project the explicit Proxy rule.
         await vm.RefreshAsync();
 
         Assert.Equal(ProcessAction.Proxy, qq.Action);
+        Assert.Equal(ProcessAction.Proxy, Assert.Single(settings.ProcessRules).Action);
     }
 
     private static ProcessMonitorService NewService(IEnumerable<ProcessMonitorService.ProcessRecord> records) =>

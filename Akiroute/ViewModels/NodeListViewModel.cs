@@ -21,24 +21,37 @@ namespace Akiroute.ViewModels;
 /// to <see cref="DispatcherHelper.RunOnUiThread"/>) — while the private node
 /// repository is guarded by a lock so background operations (ping completions) can
 /// read it safely.
+///
+/// State boundary (F01): the model commit of every subscription apply
+/// (<c>Settings.Nodes</c>/<c>Settings.Subscriptions</c> mutation) runs on the
+/// injected <see cref="IStateDispatcher"/> — the UI thread in production, the
+/// same thread <see cref="Services.SettingsPersistenceCoordinator"/> captures
+/// snapshots on — so a save can never serialize a list mid-mutation. With a null
+/// dispatcher (test host) the commit runs inline on the calling thread.
 /// </summary>
 public partial class NodeListViewModel : ObservableObject
 {
     private readonly PingService _ping;
     private readonly Action<Action> _runOnUiThread;
+    private readonly IStateDispatcher? _uiState;
 
-    /// <summary>Shared <see cref="HttpClient"/> for subscription fetches — avoids
-    /// socket exhaustion from per-request disposal (D6).</summary>
-    private static readonly HttpClient SharedHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
+    /// <summary>
+    /// Bounded subscription client (manual redirects, no https downgrade,
+    /// streamed 8 MiB cap, 15 s timeout). Shared instance as a test seam
+    /// alternative; production code never requests a feed without these limits.
+    /// </summary>
+    private static readonly HttpSubscriptionClient SubscriptionClient = new();
 
     /// <summary>
     /// Test seam: when non-null, subscription fetches use this delegate instead of
-    /// <see cref="SharedHttpClient"/>. Set to <c>null</c> in test teardown.
+    /// the bounded <see cref="HttpSubscriptionClient"/>. Set to <c>null</c> in test teardown.
     /// </summary>
     internal Func<Uri, CancellationToken, Task<string>>? SubscriptionFetchOverrideForTests { get; set; }
 
     /// <summary>Serializes access to <see cref="_allNodes"/>.</summary>
     private readonly object _nodesGate = new();
+
+    private readonly SubscriptionRefreshCoordinator _refreshCoordinator = new();
 
     /// <summary>Complete, unfiltered node repository; <see cref="Nodes"/> is a projection of this.</summary>
     private readonly List<ProxyNode> _allNodes = new();
@@ -96,6 +109,9 @@ public partial class NodeListViewModel : ObservableObject
     /// </summary>
     public event EventHandler? NodesImported;
 
+    /// <summary>Raised when realized node cards must re-render (ping/rename/selection/restore).</summary>
+    public event EventHandler? PresentationChanged;
+
     /// <summary>
     /// Creates the view model using the real UI dispatcher as the thread marshaler.
     /// </summary>
@@ -113,11 +129,22 @@ public partial class NodeListViewModel : ObservableObject
     /// <param name="settings">The application settings singleton.</param>
     /// <param name="ping">The latency probe service.</param>
     /// <param name="runOnUiThread">Executes an action on the UI thread.</param>
-    public NodeListViewModel(AppSettings settings, PingService ping, Action<Action> runOnUiThread)
+    /// <param name="uiState">
+    /// Marshals the settings-model commit onto the state (UI) thread; null runs
+    /// the commit inline on the calling thread (test host without a dispatcher).
+    /// Production binds the SAME dispatcher the persistence coordinator captures
+    /// snapshots on (F01 shared boundary).
+    /// </param>
+    public NodeListViewModel(
+        AppSettings settings,
+        PingService ping,
+        Action<Action> runOnUiThread,
+        IStateDispatcher? uiState = null)
     {
         Settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _ping = ping ?? throw new ArgumentNullException(nameof(ping));
         _runOnUiThread = runOnUiThread ?? throw new ArgumentNullException(nameof(runOnUiThread));
+        _uiState = uiState;
 
         // Seed the repository from the persisted node list and restore the selection.
         lock (_nodesGate)
@@ -220,6 +247,7 @@ public partial class NodeListViewModel : ObservableObject
         {
             ApplyFilter();
             NodesImported?.Invoke(this, EventArgs.Empty);
+            PresentationChanged?.Invoke(this, EventArgs.Empty);
         });
     }
 
@@ -287,6 +315,7 @@ public partial class NodeListViewModel : ObservableObject
         finally
         {
             IsPinging = false;
+            NotifyPresentationChanged();
         }
     }
 
@@ -321,6 +350,7 @@ public partial class NodeListViewModel : ObservableObject
             if (changed)
             {
                 NodesImported?.Invoke(this, EventArgs.Empty);
+                PresentationChanged?.Invoke(this, EventArgs.Empty);
             }
         });
     }
@@ -342,10 +372,10 @@ public partial class NodeListViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Fetches a subscription URL (http/https only, 15 s timeout) and imports every
-    /// node parsed from the response body. Failures are surfaced through
-    /// <see cref="ImportError"/> instead of being thrown, and
-    /// <see cref="NodesImported"/> is only raised when at least one node was added.
+    /// Fetches a subscription URL and imports its nodes. The fetch is tracked by
+    /// the refresh coordinator (so a restore can invalidate it), and a URL
+    /// already known to the app is applied through the replacement path instead
+    /// of being appended again.
     /// </summary>
     /// <param name="url">The subscription feed URL.</param>
     /// <param name="cancellationToken">Cancels the in-flight fetch.</param>
@@ -354,28 +384,49 @@ public partial class NodeListViewModel : ObservableObject
     {
         ImportError = null;
 
-        if (string.IsNullOrWhiteSpace(url)
-            || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (!SubscriptionIdentity.TryGetKey(url, out var key))
         {
             ImportError = Loc.Get("Error.SubUrlInvalid");
             return;
         }
 
-        string content;
-        try
-        {
-            content = SubscriptionFetchOverrideForTests is not null
-                ? await SubscriptionFetchOverrideForTests(uri, cancellationToken).ConfigureAwait(false)
-                : await SharedHttpClient.GetStringAsync(uri, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException)
-        {
-            ImportError = string.Format(Loc.Get("Error.SubFetchFailed"), ex.Message);
-            return;
-        }
+        var uri = new Uri(url!.Trim());
+        var importKey = "import:" + key;
+        var refresh = _refreshCoordinator.RefreshAsync(
+            importKey,
+            ct => SubscriptionFetchOverrideForTests is not null
+                ? SubscriptionFetchOverrideForTests(uri, ct)
+                : SubscriptionClient.FetchAsync(uri, ct),
+            (content, guard) => ApplyImportAsync(url!.Trim(), uri, key, content, guard),
+            cancellationToken);
+        _refreshCoordinator.Track(refresh);
 
-        var imported = NodeLinkParser.Parse(content);
+        var result = await refresh.ConfigureAwait(false);
+        if (result.Status == SubscriptionRefreshStatus.Failed)
+        {
+            ImportError = string.Format(Loc.Get("Error.SubFetchFailed"), result.Error);
+        }
+        else if (result.Status is SubscriptionRefreshStatus.Stale or SubscriptionRefreshStatus.Cancelled)
+        {
+            ImportError = Loc.Get("Info.SubUpdateDiscarded");
+        }
+        else if (result.Status == SubscriptionRefreshStatus.Invalid)
+        {
+            ImportError = Loc.Get("Error.SubNoNodesParsed");
+        }
+    }
+
+    /// <summary>
+    /// Applies an import response: resolves/creates the feed entry and either
+    /// replaces an existing feed or adds the new feed's deduplicated nodes. The
+    /// guard is re-checked under the node lock immediately before mutation, and
+    /// the model commit itself runs on the state thread (F01 boundary).
+    /// </summary>
+    private async Task<SubscriptionApplyOutcome> ApplyImportAsync(
+        string url, Uri uri, string key, string content, Func<bool> guard)
+    {
+        var parsed = NodeLinkParser.ParseDetailed(content);
+        var imported = parsed.Nodes;
         if (imported.Count == 0)
         {
             imported.AddRange(ClashConfigParser.Parse(content));
@@ -383,90 +434,129 @@ public partial class NodeListViewModel : ObservableObject
 
         if (imported.Count == 0)
         {
-            ImportError = Loc.Get("Error.SubNoNodesParsed");
-            return;
+            return new SubscriptionApplyOutcome(0, 0, 0, Loc.Get("Error.SubNoNodesParsed"), HasNodes: false);
         }
 
-        // Upsert subscription entry: match by trimmed URL (case-insensitive).
-        var trimmedUrl = url.Trim();
-        SubscriptionEntry entry;
-        lock (_nodesGate)
+        var existing = await OnStateThread(() =>
         {
-            entry = Settings.Subscriptions.Find(
-                           s => string.Equals(s.Url?.Trim(), trimmedUrl, StringComparison.OrdinalIgnoreCase))
-                       ?? new SubscriptionEntry
-                       {
-                           Id = Guid.NewGuid().ToString("N"),
-                           Name = uri.Host,
-                           Url = trimmedUrl,
-                       };
-
-            if (!Settings.Subscriptions.Contains(entry))
+            lock (_nodesGate)
             {
-                Settings.Subscriptions.Add(entry);
+                return FindSubscriptionByKey(key);
             }
+        }).ConfigureAwait(false);
 
-            entry.LastUpdated = DateTimeOffset.Now;
-        }
-
-        // Tag every parsed node with the subscription id before dedup/add.
-        foreach (var node in imported)
+        if (existing is not null)
         {
-            node.SourceSubscriptionId = entry.Id;
+            return await ApplyFeedParsedAsync(existing, imported, parsed.Warnings.Count, guard).ConfigureAwait(false);
         }
 
-        // The subscription ENTRY itself was upserted with a fresh LastUpdated
-        // above, so NodesImported must be raised even when zero new nodes
-        // arrived — otherwise an unchanged feed is re-fetched after every
-        // restart.
-        AddImported(imported, raiseWhenUnchanged: true);
+        var commit = await OnStateThread(() => CommitNewFeed(url, uri, key, imported, guard)).ConfigureAwait(false);
+        if (commit.Stale)
+        {
+            return new SubscriptionApplyOutcome(0, 0, 0, string.Empty, Stale: true);
+        }
+
+        if (commit.ReplacedExisting)
+        {
+            // A concurrent import created the same feed between the pre-check
+            // and the commit; route through the replacement path so the outcome
+            // and event flow stay identical to a plain re-import.
+            return await ApplyFeedParsedAsync(
+                commit.Existing!, imported, parsed.Warnings.Count, guard).ConfigureAwait(false);
+        }
+
+        var insecure = CountInsecureNodes(imported);
+        if (insecure > 0)
+        {
+            ImportError = string.Format(Loc.Get("Error.InsecureNotSupported"), insecure);
+        }
+
+        // Mirrors AddImported's unconditional raise for subscription imports:
+        // the entry's LastUpdated must be persisted even without new nodes.
+        _runOnUiThread(() =>
+        {
+            ApplyFilter();
+            NodesImported?.Invoke(this, EventArgs.Empty);
+            PresentationChanged?.Invoke(this, EventArgs.Empty);
+        });
+
+        if (parsed.Warnings.Count > 0 && ImportError is null)
+        {
+            ImportError = string.Format(Loc.Get("Error.ImportWarnings"), parsed.Warnings.Count);
+        }
+
+        return new SubscriptionApplyOutcome(
+            commit.Added, 0, 0, string.Format(Loc.Get("Info.ImportedNodes"), commit.Added));
     }
 
+    /// <summary>Finds the subscription entry whose URL identity matches <paramref name="key"/>; call under <see cref="_nodesGate"/>.</summary>
+    private SubscriptionEntry? FindSubscriptionByKey(string key) =>
+        Settings.Subscriptions.Find(
+            s => s is not null
+                 && SubscriptionIdentity.TryGetKey(s.Url, out var existingKey)
+                 && string.Equals(existingKey, key, StringComparison.Ordinal));
+
     /// <summary>
-    /// Re-fetches the subscription feed for <paramref name="entry"/> and
-    /// replaces the stale nodes (those tagged with
-    /// <see cref="ProxyNode.SourceSubscriptionId"/> matching
-    /// <see cref="SubscriptionEntry.Id"/>) with the fresh parse result.
-    /// Nodes from other sources (manual imports, other subscriptions) are
-    /// never touched.
+    /// Re-fetches the subscription feed for <paramref name="entry"/> and applies
+    /// the fresh parse through the source-scoped replacement path.
     /// </summary>
     /// <param name="entry">The subscription to update.</param>
     /// <param name="cancellationToken">Cancels the in-flight fetch.</param>
     /// <returns>
-    /// Human-readable summary on success (e.g. "订阅已更新：新增 2，移除 1")
-    /// or a failure description. On failure the node list and
-    /// <see cref="SubscriptionEntry.LastUpdated"/> are left untouched.
+    /// Human-readable summary on success or a failure description. On failure
+    /// the node list and <see cref="SubscriptionEntry.LastUpdated"/> are left
+    /// untouched.
     /// </returns>
     public async Task<string> UpdateSubscriptionAsync(SubscriptionEntry entry, CancellationToken cancellationToken = default)
     {
-        // ── Validate ──────────────────────────────────────────────────
-        if (entry is null
-            || string.IsNullOrWhiteSpace(entry.Url)
-            || !Uri.TryCreate(entry.Url.Trim(), UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (entry is null || !SubscriptionIdentity.IsValid(entry.Url))
         {
             AppLogger.Warn("subscription update failed — invalid url");
             return Loc.Get("Error.SubUrlInvalid");
         }
 
-        // ── Fetch ─────────────────────────────────────────────────────
-        string content;
-        try
+        var uri = new Uri(entry.Url!.Trim());
+        var refresh = _refreshCoordinator.RefreshAsync(
+            entry.Id,
+            ct => SubscriptionFetchOverrideForTests is not null
+                ? SubscriptionFetchOverrideForTests(uri, ct)
+                : SubscriptionClient.FetchAsync(uri, ct),
+            (content, guard) => ApplyFeedAsync(entry, content, guard),
+            cancellationToken);
+        _refreshCoordinator.Track(refresh);
+
+        var result = await refresh.ConfigureAwait(false);
+        if (result.Status == SubscriptionRefreshStatus.Failed)
         {
-            content = SubscriptionFetchOverrideForTests is not null
-                ? await SubscriptionFetchOverrideForTests(uri, cancellationToken).ConfigureAwait(false)
-                : await SharedHttpClient.GetStringAsync(uri, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException)
-        {
-            // Exception messages can echo the full request URL — scrub URLs
-            // out of the text before it reaches the plaintext log.
-            AppLogger.Warn($"subscription update failed url={RedactUrlForLog(entry.Url)} error={ScrubUrlsInText(ex.Message)}");
-            return string.Format(Loc.Get("Error.SubFetchFailed"), ex.Message);
+            AppLogger.Warn($"subscription update failed url={RedactUrlForLog(entry.Url)} error={ScrubUrlsInText(result.Error)}");
+            return string.Format(Loc.Get("Error.SubFetchFailed"), result.Error);
         }
 
-        // ── Parse ─────────────────────────────────────────────────────
-        var fresh = NodeLinkParser.Parse(content);
+        if (result.Status is SubscriptionRefreshStatus.Stale or SubscriptionRefreshStatus.Cancelled)
+        {
+            AppLogger.Info($"subscription update discarded ({result.Status}) url={RedactUrlForLog(entry.Url)}");
+            return Loc.Get("Info.SubUpdateDiscarded");
+        }
+
+        return result.Summary;
+    }
+
+    /// <summary>Invalidates every in-flight refresh; used by the restore transaction.</summary>
+    public void InvalidateAllSubscriptionUpdates() => _refreshCoordinator.InvalidateAll();
+
+    /// <summary>Waits for in-flight refreshes to finish (restore boundary).</summary>
+    public Task DrainSubscriptionUpdatesAsync(CancellationToken cancellationToken) =>
+        _refreshCoordinator.DrainAsync(cancellationToken);
+
+    /// <summary>
+    /// Parses a feed body and applies it under source-scoped identity. The guard
+    /// is evaluated inside the node lock immediately before any mutation, so an
+    /// invalidation that races the check cannot resurrect a removed feed.
+    /// </summary>
+    private async Task<SubscriptionApplyOutcome> ApplyFeedAsync(SubscriptionEntry entry, string content, Func<bool> guard)
+    {
+        var parsed = NodeLinkParser.ParseDetailed(content);
+        var fresh = parsed.Nodes;
         if (fresh.Count == 0)
         {
             fresh.AddRange(ClashConfigParser.Parse(content));
@@ -475,39 +565,125 @@ public partial class NodeListViewModel : ObservableObject
         if (fresh.Count == 0)
         {
             AppLogger.Warn($"subscription update parsed 0 nodes url={RedactUrlForLog(entry.Url)}");
-            return Loc.Get("Error.SubNoNodesParsedShort");
+            return new SubscriptionApplyOutcome(0, 0, 0, Loc.Get("Error.SubNoNodesParsedShort"), HasNodes: false);
         }
 
-        // ── Replace-on-update under _nodesGate ────────────────────────
-        //
-        // Threading rationale: _allNodes and Settings.Nodes are plain
-        // List<ProxyNode> — safe to mutate under _nodesGate from any
-        // thread. Observable mutations on Nodes (the ObservableCollection
-        // bound to the UI) must happen on the UI thread. We follow the
-        // same split used by AddImported: perform all List mutations
-        // under the lock, collect results (added/removed counts,
-        // selection-lost flag), then marshal ApplyFilter + property
-        // writes + event raise through _runOnUiThread. This avoids
-        // blocking the caller thread on UI dispatch and keeps the lock
-        // critical section short.
-        int added;
-        int removed;
-        int renamed;
-        bool selectionLost;
+        return await ApplyFeedParsedAsync(entry, fresh, parsed.Warnings.Count, guard).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    /// Applies an already-parsed feed under source-scoped identity: nodes owned
+    /// by this feed are matched by configuration fingerprint (the same config
+    /// keeps its id), stale owned nodes are removed, and additions come from a
+    /// deduplicated fresh map. Nodes owned by other sources are never touched.
+    /// The model commit is dispatched onto the state thread (F01 boundary).
+    /// </summary>
+    private async Task<SubscriptionApplyOutcome> ApplyFeedParsedAsync(
+        SubscriptionEntry entry,
+        List<ProxyNode> fresh,
+        int warningCount,
+        Func<bool> guard)
+    {
+        var commit = await OnStateThread(() => CommitFeed(entry, fresh, guard)).ConfigureAwait(false);
+        if (commit.Stale)
+        {
+            return new SubscriptionApplyOutcome(0, 0, 0, string.Empty, Stale: true);
+        }
+
+        int added = commit.Added;
+        int removed = commit.Removed;
+        int renamed = commit.Renamed;
+        bool selectionLost = commit.SelectionLost;
+
+        _runOnUiThread(() =>
+        {
+            // Renames also need a filter refresh: a node renamed into or out of
+            // the current search results must appear/disappear immediately.
+            if (added + removed > 0 || renamed > 0)
+            {
+                ApplyFilter();
+
+                if (selectionLost)
+                {
+                    SelectedNode = null;
+                    Settings.SelectedNodeId = "";
+                }
+            }
+
+            NodesImported?.Invoke(this, EventArgs.Empty);
+            PresentationChanged?.Invoke(this, EventArgs.Empty);
+        });
+
+        var insecure = CountInsecureNodes(fresh);
+        if (insecure > 0)
+        {
+            ImportError = string.Format(Loc.Get("Error.InsecureNotSupported"), insecure);
+        }
+        else if (selectionLost)
+        {
+            ImportError = Loc.Get("Info.SelectionCleared");
+        }
+        else if (warningCount > 0 && added > 0)
+        {
+            ImportError = string.Format(Loc.Get("Error.ImportWarnings"), warningCount);
+        }
+
+        AppLogger.Info($"subscription updated url={RedactUrlForLog(entry.Url)} added={added} removed={removed}");
+        return new SubscriptionApplyOutcome(
+            added, removed, renamed, string.Format(Loc.Get("Info.SubUpdated"), added, removed));
+    }
+
+    /// <summary>Outcome of one feed commit executed on the state thread.</summary>
+    private sealed record FeedCommitResult(
+        int Added,
+        int Removed,
+        int Renamed,
+        bool SelectionLost,
+        bool Stale = false,
+        bool ReplacedExisting = false,
+        SubscriptionEntry? Existing = null);
+
+    /// <summary>
+    /// Runs <paramref name="func"/> on the state (UI) thread — the shared
+    /// settings-mutation boundary. Null dispatcher (test host) runs inline.
+    /// </summary>
+    private Task<T> OnStateThread<T>(Func<T> func) =>
+        _uiState?.InvokeAsync(func, CancellationToken.None) ?? Task.FromResult(func());
+
+    /// <summary>
+    /// Commits a fresh feed body under source-scoped identity. Runs on the state
+    /// thread under <see cref="_nodesGate"/>: checks the generation guard, then
+    /// the restore-window guard (F08) — the entry must still exist in the live
+    /// subscription set — and otherwise replaces the feed's owned nodes.
+    /// </summary>
+    private FeedCommitResult CommitFeed(SubscriptionEntry entry, List<ProxyNode> fresh, Func<bool> guard)
+    {
         lock (_nodesGate)
         {
-            var entryId = entry.Id;
+            if (!guard())
+            {
+                return new FeedCommitResult(0, 0, 0, false, Stale: true);
+            }
 
-            // The config FINGERPRINT decides node identity, not the endpoint:
-            // a provider that keeps host:port but rotates the password/UUID
-            // produces a different fingerprint, so the stale node is replaced
-            // and the fresh credentials take effect.
+            // Restore-window guard (F08): a fetch that started during a restore
+            // transaction holds a brand-new generation, so the generation check
+            // above passes even though the restore replaced the document.
+            // Committing would resurrect pre-restore nodes, so the entry must
+            // still exist — matched by id AND URL identity — for the commit to
+            // apply. Zero mutation otherwise.
+            var liveEntry = FindLiveSubscription(entry);
+            if (liveEntry is null)
+            {
+                return new FeedCommitResult(0, 0, 0, false, Stale: true);
+            }
+
+            var entryId = liveEntry.Id;
+
             var freshByFingerprint = new Dictionary<string, ProxyNode>(StringComparer.Ordinal);
             foreach (var node in fresh)
             {
                 node.SourceSubscriptionId = entryId;
-                freshByFingerprint[NodeFingerprint(node)] = node;
+                freshByFingerprint[NodeIdentity.ConfigurationFingerprint(node)] = node;
             }
 
             var toRemove = new List<ProxyNode>();
@@ -519,9 +695,8 @@ public partial class NodeListViewModel : ObservableObject
                     continue;
                 }
 
-                if (freshByFingerprint.TryGetValue(NodeFingerprint(owned), out var freshMatch))
+                if (freshByFingerprint.TryGetValue(NodeIdentity.ConfigurationFingerprint(owned), out var freshMatch))
                 {
-                    // Same config: only sync the provider-side display name.
                     if (!string.Equals(owned.Name, freshMatch.Name, StringComparison.Ordinal))
                     {
                         nameUpdates.Add((owned, freshMatch.Name ?? string.Empty));
@@ -533,18 +708,17 @@ public partial class NodeListViewModel : ObservableObject
                 }
             }
 
-            var existingFingerprints = new HashSet<string>(
-                _allNodes.Select(static n => NodeFingerprint(n)),
+            var existingKeys = new HashSet<string>(
+                _allNodes.Select(n => NodeIdentity.ScopedKey(n.SourceSubscriptionId, n)),
                 StringComparer.Ordinal);
-            var toAdd = fresh
-                .Where(n => !existingFingerprints.Contains(NodeFingerprint(n)))
+            var toAdd = freshByFingerprint
+                .Where(pair => !existingKeys.Contains(NodeIdentity.ScopedKey(entryId, pair.Value)))
+                .Select(pair => pair.Value)
                 .ToList();
 
-            // Check if the currently selected node is about to be removed.
-            selectionLost = toRemove.Any(n => ReferenceEquals(SelectedNode, n));
+            var selectionLost = toRemove.Any(n => ReferenceEquals(SelectedNode, n));
 
-            // Apply removals to both lists.
-            removed = 0;
+            var removed = 0;
             foreach (var node in toRemove)
             {
                 if (_allNodes.Remove(node))
@@ -554,8 +728,7 @@ public partial class NodeListViewModel : ObservableObject
                 }
             }
 
-            // Apply additions to both lists.
-            added = 0;
+            var added = 0;
             foreach (var node in toAdd)
             {
                 _allNodes.Add(node);
@@ -563,40 +736,83 @@ public partial class NodeListViewModel : ObservableObject
                 added++;
             }
 
-            renamed = nameUpdates.Count;
+            var renamed = nameUpdates.Count;
             foreach (var (owned, name) in nameUpdates)
             {
                 owned.Name = name;
             }
 
-            entry.LastUpdated = DateTimeOffset.Now;
+            liveEntry.LastUpdated = DateTimeOffset.Now;
+
+            return new FeedCommitResult(added, removed, renamed, selectionLost);
         }
+    }
 
-        // ── UI-thread mutations ───────────────────────────────────────
-        // NodesImported is raised even when the feed content did not change:
-        // entry.LastUpdated was refreshed above and must be persisted, or the
-        // unchanged feed is re-fetched after every restart.
-        _runOnUiThread(() =>
+    /// <summary>
+    /// Creates a brand-new feed entry and adds its deduplicated nodes. Runs on
+    /// the state thread under <see cref="_nodesGate"/>; re-checks the generation
+    /// guard and re-resolves the feed by URL so a concurrent same-URL import
+    /// routes through the replacement path instead of duplicating the entry.
+    /// </summary>
+    private FeedCommitResult CommitNewFeed(string url, Uri uri, string key, List<ProxyNode> imported, Func<bool> guard)
+    {
+        lock (_nodesGate)
         {
-            // Renames also need a filter refresh: a node renamed into or out
-            // of the current search results must appear/disappear immediately.
-            if (added + removed > 0 || renamed > 0)
+            if (!guard())
             {
-                ApplyFilter();
-
-                // Clear selection on UI thread if the selected node was removed.
-                if (selectionLost)
-                {
-                    SelectedNode = null;
-                    Settings.SelectedNodeId = "";
-                }
+                return new FeedCommitResult(0, 0, 0, false, Stale: true);
             }
 
-            NodesImported?.Invoke(this, EventArgs.Empty);
-        });
+            var existing = FindSubscriptionByKey(key);
+            if (existing is not null)
+            {
+                return new FeedCommitResult(0, 0, 0, false, ReplacedExisting: true, Existing: existing);
+            }
 
-        AppLogger.Info($"subscription updated url={RedactUrlForLog(entry.Url)} added={added} removed={removed}");
-        return string.Format(Loc.Get("Info.SubUpdated"), added, removed);
+            var entry = new SubscriptionEntry
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Name = uri.Host,
+                Url = url,
+            };
+            Settings.Subscriptions.Add(entry);
+            entry.LastUpdated = DateTimeOffset.Now;
+
+            foreach (var node in imported)
+            {
+                node.SourceSubscriptionId = entry.Id;
+            }
+
+            var added = AddImportedCore(imported);
+            return new FeedCommitResult(added, 0, 0, false);
+        }
+    }
+
+    /// <summary>
+    /// Restore-window guard lookup (F08): the feed's entry must still be part of
+    /// the live subscription set, matched by id AND canonical URL identity. A
+    /// restored document that removed the feed — or reused the id for a
+    /// different URL — yields null and the commit must not apply.
+    /// </summary>
+    private SubscriptionEntry? FindLiveSubscription(SubscriptionEntry entry)
+    {
+        if (!SubscriptionIdentity.TryGetKey(entry.Url, out var entryKey))
+        {
+            return null;
+        }
+
+        foreach (var candidate in Settings.Subscriptions)
+        {
+            if (candidate is not null
+                && string.Equals(candidate.Id, entry.Id, StringComparison.Ordinal)
+                && SubscriptionIdentity.TryGetKey(candidate.Url, out var candidateKey)
+                && string.Equals(candidateKey, entryKey, StringComparison.Ordinal))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -674,13 +890,20 @@ public partial class NodeListViewModel : ObservableObject
             return null;
         }
 
-        var imported = NodeLinkParser.Parse(text);
+        var parsed = NodeLinkParser.ParseDetailed(text);
+        var imported = parsed.Nodes;
         if (imported.Count == 0)
         {
             imported.AddRange(ClashConfigParser.Parse(text));
         }
 
-        return AddImported(imported);
+        var summary = AddImported(imported);
+        if (parsed.Warnings.Count > 0 && ImportError is null)
+        {
+            ImportError = string.Format(Loc.Get("Error.ImportWarnings"), parsed.Warnings.Count);
+        }
+
+        return summary;
     }
 
     /// <summary>
@@ -694,29 +917,7 @@ public partial class NodeListViewModel : ObservableObject
     private string? AddImported(IEnumerable<ProxyNode> imported, bool raiseWhenUnchanged = false)
     {
         var nodes = imported as IList<ProxyNode> ?? imported.ToList();
-        var added = 0;
-        lock (_nodesGate)
-        {
-            // Dedupe by CONFIG fingerprint, not bare endpoint: a subscription
-            // node with the same host:port but different credentials as a
-            // manual node is a distinct node and must be imported (the update
-            // path applies the same identity rule).
-            var known = new HashSet<string>(
-                _allNodes.Select(static node => NodeFingerprint(node)),
-                StringComparer.Ordinal);
-
-            foreach (var node in nodes)
-            {
-                if (node is null || !known.Add(NodeFingerprint(node)))
-                {
-                    continue;
-                }
-
-                _allNodes.Add(node);
-                Settings.Nodes.Add(node);
-                added++;
-            }
-        }
+        var added = AddImportedCore(nodes);
 
         var insecure = CountInsecureNodes(nodes);
         if (insecure > 0)
@@ -734,6 +935,7 @@ public partial class NodeListViewModel : ObservableObject
             {
                 ApplyFilter();
                 NodesImported?.Invoke(this, EventArgs.Empty);
+                PresentationChanged?.Invoke(this, EventArgs.Empty);
             });
         }
 
@@ -743,6 +945,40 @@ public partial class NodeListViewModel : ObservableObject
         }
 
         return string.Format(Loc.Get("Info.ImportedNodes"), added);
+    }
+
+    /// <summary>
+    /// Mutation core of <see cref="AddImported"/>: appends the not-yet-known
+    /// nodes (source-scoped dedupe) under <see cref="_nodesGate"/> and returns
+    /// the added count — no events, so the state-thread commit can call it.
+    /// </summary>
+    private int AddImportedCore(IList<ProxyNode> nodes)
+    {
+        var added = 0;
+        lock (_nodesGate)
+        {
+            // Dedupe is SOURCE-SCOPED: identity is (subscription id or manual,
+            // configuration fingerprint). Nodes from different sources never
+            // consume each other's ownership, and manual nodes coexist with a
+            // feed's identical configuration.
+            var known = new HashSet<string>(
+                _allNodes.Select(static node => NodeIdentity.ScopedKey(node.SourceSubscriptionId, node)),
+                StringComparer.Ordinal);
+
+            foreach (var node in nodes)
+            {
+                if (node is null || !known.Add(NodeIdentity.ScopedKey(node.SourceSubscriptionId, node)))
+                {
+                    continue;
+                }
+
+                _allNodes.Add(node);
+                Settings.Nodes.Add(node);
+                added++;
+            }
+        }
+
+        return added;
     }
 
     /// <summary>
@@ -808,30 +1044,63 @@ public partial class NodeListViewModel : ObservableObject
         (node.Address?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false);
 
     /// <summary>
-    /// Config fingerprint for subscription updates: the endpoint plus EVERY
-    /// ExtraParams entry (canonical: keys sorted, JSON-encoded values), hashed
-    /// with SHA-256. Covering the whole parameter dictionary means any field
-    /// the builder consumes (uuid, password, method, tls, alterId, alpn,
-    /// fingerprint, headerType, reality keys, ...) changes the fingerprint —
-    /// a field list maintained by hand would silently drift as protocols grow.
-    /// Display name is deliberately excluded; DNS name comparison is
-    /// case-insensitive; credentials are never case-folded.
+    /// Stops a removed subscription's ownership: its nodes become manual nodes
+    /// instead of disappearing, and duplicates within the manual pool are
+    /// collapsed by configuration fingerprint (first occurrence wins).
     /// </summary>
-    private static string NodeFingerprint(ProxyNode node)
+    public void DetachSubscription(string entryId)
     {
-        var pairs = new List<string>();
-        if (node.ExtraParams is not null)
+        if (string.IsNullOrEmpty(entryId))
         {
-            foreach (var pair in node.ExtraParams)
+            return;
+        }
+
+        var changed = false;
+        lock (_nodesGate)
+        {
+            // Same lock order as the apply guard: invalidation and detachment
+            // are atomic with respect to a refresh commit.
+            _refreshCoordinator.Invalidate(entryId);
+
+            var manualKeys = new HashSet<string>(
+                _allNodes.Where(n => n.SourceSubscriptionId is null)
+                    .Select(n => NodeIdentity.ConfigurationFingerprint(n)),
+                StringComparer.Ordinal);
+
+            var duplicates = new List<ProxyNode>();
+            foreach (var node in _allNodes.Where(n => string.Equals(n.SourceSubscriptionId, entryId, StringComparison.Ordinal)))
             {
-                pairs.Add(pair.Key + "=" + (pair.Value?.ToJsonString() ?? "null"));
+                node.SourceSubscriptionId = null;
+                changed = true;
+                if (!manualKeys.Add(NodeIdentity.ConfigurationFingerprint(node)))
+                {
+                    duplicates.Add(node);
+                }
+            }
+
+            foreach (var duplicate in duplicates)
+            {
+                _allNodes.Remove(duplicate);
+                Settings.Nodes.Remove(duplicate);
             }
         }
-        pairs.Sort(StringComparer.Ordinal);
 
-        var payload = $"{node.Type}|{node.Address?.ToLowerInvariant()}|{node.Port}|{string.Join("|", pairs)}";
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
+        if (!changed)
+        {
+            return;
+        }
+
+        _runOnUiThread(() =>
+        {
+            ApplyFilter();
+            NodesImported?.Invoke(this, EventArgs.Empty);
+            PresentationChanged?.Invoke(this, EventArgs.Empty);
+        });
     }
+
+    /// <summary>Notifies the UI that non-observable node fields changed (edit/ping).</summary>
+    public void NotifyPresentationChanged() =>
+        _runOnUiThread(() => PresentationChanged?.Invoke(this, EventArgs.Empty));
 
     /// <summary>True when an ExtraParams entry carries a truthy insecure flag.</summary>
     private static bool IsTruthyParam(ProxyNode node, string key)

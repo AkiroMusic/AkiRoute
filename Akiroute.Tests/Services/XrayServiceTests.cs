@@ -141,6 +141,13 @@ public class XrayServiceTests : IDisposable
             Assert.Contains(XrayServiceState.Running, states);
             Assert.InRange(service.LocalPort, preferredPort, preferredPort + 27);
             Assert.True(CanConnect(service.LocalPort), "SOCKS inbound must be reachable on the resolved port");
+            // Engine output is delivered asynchronously; poll instead of
+            // asserting on the first instant after readiness.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+            while (logLines.IsEmpty && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(50);
+            }
             Assert.NotEmpty(logLines);
         }
         finally
@@ -148,6 +155,14 @@ public class XrayServiceTests : IDisposable
             // Stop and assert the full teardown.
             await service.StopAsync();
             Assert.False(service.IsRunning);
+            // The Stopped notification is published outside the state lock —
+            // possibly from the process-exited callback racing this assertion —
+            // so give it a short bounded grace period before asserting.
+            var stoppedDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+            while (!states.Contains(XrayServiceState.Stopped) && DateTime.UtcNow < stoppedDeadline)
+            {
+                await Task.Delay(25);
+            }
             Assert.Contains(XrayServiceState.Stopped, states);
             Assert.Equal(XrayServiceState.Stopped, states.Last());
         }
